@@ -111,6 +111,29 @@ ERA5_LAND_FEATURES = [
     "land_albedo_mean", "land_snow_max",
 ]
 
+# Phase-shift-robust compact feature set (`v2-slim`): drops the 40 `h0..h4` slot columns,
+# `lapse_700_600_mean`, and ERA5-Land columns while retaining ETA flight winds & diurnal bottlenecks.
+SLIM_HOURLY_FEATURES = [
+    "tail_lead_mean", "tail_lead_min_leg", "tail_lead_last_leg", "cross_lead_mean", "headwind_share_lead",
+    "tail_pack_mean", "tail_pack_min_leg",
+    "wind_flt_mean", "wind_flt_max_h", "wind100_mean", "gust10_max_h", "shear_sfc_flt_mean",
+    "blh_mean", "blh_max", "blh_decay_late",
+    "usable_mean", "usable_lead_mean", "usable_lead_min", "usable_pack_min", "pack_late_collapse_m",
+    "cloud_base_above_mean", "sunshine_mean", "cloud_total_mean", "cloud_low_mean", "cloud_buildup",
+    "rain_total_mm", "rain_max_mmh", "rain_day_before_mm",
+    "cape_mean", "spread_mean", "t2m_mean", "lapse_850_700_mean", "rh_700_mean", "rh_850_mean",
+    "skin_minus_air_mean", "soil_moisture_mean", "freezing_level_mean",
+    "wstar_rad_mean", "wstar_rad_decay",
+    "mc_rad_speed_lead_kmh", "mc_rad_margin_lead_h", "mc_rad_margin_pack_h", "mc_rad_unflyable_share",
+    "route_chips",
+]
+SLIM_TERRAIN_FEATURES = [
+    "route_elev_mean", "route_elev_max", "route_relief_5km_mean", "route_tpi_20km_mean",
+    "route_ridge_share", "route_sun_direct_lead", "route_upslope_flt_lead", "cell_usable_min_lead",
+]
+assert set(SLIM_HOURLY_FEATURES) <= set(HOURLY_CORE_FEATURES)
+assert set(SLIM_TERRAIN_FEATURES) <= set(TERRAIN_ROUTE_FEATURES)
+
 # Hourly variables eligible for chip-hour Forecast -> ERA5 Quantile Mapping.
 HOURLY_QM_THERMO_SINGLE = [
     "blh_m", "cloud_base_m", "t2m_c", "dewpoint_c", "sunshine_wm2",
@@ -582,31 +605,53 @@ def maccready_task_summary(
     task_window_h: dict[str, float],
     glider_class: str = "CCC",
     prefix: str = "mc",
+    wind_avail: np.ndarray | None = None,
 ) -> pd.DataFrame:
-    """Aggregate segment-level MacCready groundspeeds into task-level time, speed, and margin."""
-    v_kmh, unfly = maccready_segment_groundspeed_kmh(climb_ms, u_tail_ms, u_cross_ms, glider_class=glider_class)
+    """Aggregate segment-level MacCready groundspeeds into task-level time, speed, and margin.
+
+    Route-less fallback tasks (`has_route == False`) evaluate still-air MacCready kinematics
+    (`u_tail = u_cross = 0`). Tasks with turnpoint routes (`has_route == True`) require wind
+    availability on >= 50% of route distance; if wind is absent across the entire route, all four
+    summary columns return `NaN` rather than fabricating zero wind or 100% unflyable share.
+    """
+    climb_eff = np.asarray(climb_ms, dtype=np.float64).copy()
+    if wind_avail is None and "wind_avail" in seg_df:
+        wind_avail = seg_df["wind_avail"].to_numpy(dtype=bool)
+    if wind_avail is not None and "has_route" in seg_df:
+        no_route_wind = seg_df["has_route"].fillna(False).to_numpy(dtype=bool) & ~np.asarray(wind_avail, dtype=bool)
+        climb_eff = np.where(no_route_wind, np.nan, climb_eff)
+
+    v_kmh, unfly = maccready_segment_groundspeed_kmh(climb_eff, u_tail_ms, u_cross_ms, glider_class=glider_class)
     low_air = np.isfinite(usable_m) & (usable_m < 200.0)
     unfly = unfly | low_air
 
+    finite_seg = np.isfinite(v_kmh) & (v_kmh > 0.0)
+    seg_km_arr = seg_df["seg_km"].to_numpy(dtype=np.float64)
     tmp = pd.DataFrame({
         "task_key": seg_df["task_key"].to_numpy(),
-        "seg_km": seg_df["seg_km"].to_numpy(dtype=np.float64),
-        "seg_h": seg_df["seg_km"].to_numpy(dtype=np.float64) / np.where(np.isfinite(v_kmh), v_kmh, np.nan),
-        "unfly_km": np.where(unfly, seg_df["seg_km"].to_numpy(dtype=np.float64), 0.0),
+        "seg_km": seg_km_arr,
+        "valid_km": np.where(finite_seg, seg_km_arr, 0.0),
+        "valid_h": np.where(finite_seg, seg_km_arr / np.where(finite_seg, v_kmh, 1.0), 0.0),
+        "unfly_km": np.where(finite_seg & unfly, seg_km_arr, 0.0),
     })
-    by = tmp.groupby("task_key", sort=False)
-    tot_km = by["seg_km"].sum()
-    tot_h = by["seg_h"].sum(min_count=1)
-    unfly_share = by["unfly_km"].sum() / np.maximum(tot_km, 1e-6)
-    win_h = pd.Series({k: task_window_h.get(k, 3.0) for k in tot_km.index}, dtype=np.float64)
-    out = pd.DataFrame({
-        f"{prefix}_speed_kmh": tot_km / np.maximum(tot_h, 1e-6),
-        f"{prefix}_time_h": tot_h,
-        f"{prefix}_margin_h": win_h - tot_h,
-        f"{prefix}_unflyable_share": unfly_share,
+    by = tmp.groupby("task_key", sort=False).sum()
+    tot_km = by["seg_km"]
+    valid_km = by["valid_km"]
+    valid_h = by["valid_h"]
+    ok_cov = (valid_km >= 0.5 * np.maximum(tot_km, 1e-6)) & (valid_h > 1e-6)
+
+    speed_arr = np.where(ok_cov, valid_km / np.maximum(valid_h, 1e-6), np.nan)
+    tot_h_arr = np.where(ok_cov, tot_km / np.maximum(speed_arr, 1e-6), np.nan)
+    unfly_arr = np.where(ok_cov, by["unfly_km"] / np.maximum(valid_km, 1e-6), np.nan)
+    win_h = np.array([task_window_h.get(k, 3.0) for k in tot_km.index], dtype=np.float64)
+    margin_arr = np.where(ok_cov, win_h - tot_h_arr, np.nan)
+
+    return pd.DataFrame({
+        f"{prefix}_speed_kmh": speed_arr,
+        f"{prefix}_time_h": tot_h_arr,
+        f"{prefix}_margin_h": margin_arr,
+        f"{prefix}_unflyable_share": unfly_arr,
     }, index=tot_km.index)
-    out.loc[tot_h.isna(), [f"{prefix}_speed_kmh", f"{prefix}_margin_h"]] = np.nan
-    return out
 
 
 # ── ERA5-Land 0.1-deg Nearest-Point Join ─────────────────────────────────────
@@ -767,7 +812,15 @@ def extract_hourly_route_features(
     seg = segments_df.merge(win_df, on="task_key", how="inner")
     if not len(seg):
         empty = pd.DataFrame(index=pd.Index(tasks_df["task_key"], name="task_key"))
-        return empty, {"levels_native_1h_share": 0.0}
+        return empty, {
+            "levels_native_1h_share": 0.0,
+            "n_chip_hours": 0,
+            "task_window_h": win_map,
+            "all_chip_times": pd.DataFrame(columns=["task_key", "chip_id", "time"]),
+            "seg_wind_cov_by_task": pd.Series(dtype=float),
+            "seg_wind_cov": 0.0,
+            "pack_wind_cov": 0.0,
+        }
 
     # Build relative hour grid (task_key, chip_id, rel_h, time) for Vista A (h0..h4).
     task_chips = seg[["task_key", "chip_id", "start_h", "end_h"]].drop_duplicates(["task_key", "chip_id"])
@@ -804,12 +857,13 @@ def extract_hourly_route_features(
     seg["time_lead"] = np.minimum(np.maximum(seg["time_lead"], seg["start_h"]), seg["end_h"])
     seg["time_pack"] = np.minimum(np.maximum(seg["time_pack"], seg["start_h"]), seg["end_h"])
 
-    # Union of all unique (chip_id, time) needed across slots + leader + pack.
-    all_ct = pd.concat([
-        slot_grid[["chip_id", "time"]],
-        seg[["chip_id", "time_lead"]].rename(columns={"time_lead": "time"}),
-        seg[["chip_id", "time_pack"]].rename(columns={"time_pack": "time"}),
-    ], ignore_index=True).drop_duplicates()
+    # Union of all unique (task_key, chip_id, time) needed across slots + leader + pack.
+    all_task_ct = pd.concat([
+        slot_grid[["task_key", "chip_id", "time"]],
+        seg[["task_key", "chip_id", "time_lead"]].rename(columns={"time_lead": "time"}),
+        seg[["task_key", "chip_id", "time_pack"]].rename(columns={"time_pack": "time"}),
+    ], ignore_index=True).drop_duplicates(["task_key", "chip_id", "time"])
+    all_ct = all_task_ct[["chip_id", "time"]].drop_duplicates()
 
     wx_ct, native_1h_share = _enrich_chip_hours(all_ct, tables)
 
@@ -947,8 +1001,34 @@ def extract_hourly_route_features(
             wx_ct, left_on=["chip_id", time_col], right_on=["chip_id", "time"], how="left",
         )
         b = p["leg_bearing_rad"].to_numpy(dtype=np.float64)
-        uf = p["u_flt"].to_numpy(dtype=np.float64)
-        vf = p["v_flt"].to_numpy(dtype=np.float64)
+        uf = p["u_flt"].to_numpy(dtype=np.float64).copy()
+        vf = p["v_flt"].to_numpy(dtype=np.float64).copy()
+        raw_wind_ok = np.isfinite(uf) & np.isfinite(vf)
+        p["raw_wind_ok"] = raw_wind_ok
+
+        # Impute partial missing segment winds in vector (u, v) space per task BEFORE bearing projection
+        # so out-and-return or triangle legs never suffer tailwind sign inversion.
+        if len(p) and (~raw_wind_ok).any() and raw_wind_ok.any():
+            skm = p["seg_km"].to_numpy(dtype=np.float64)
+            w_ok = np.where(raw_wind_ok, np.maximum(skm, 1e-6), 0.0)
+            w_df = pd.DataFrame({
+                "task_key": p["task_key"].to_numpy(),
+                "uw": np.where(raw_wind_ok, uf * w_ok, 0.0),
+                "vw": np.where(raw_wind_ok, vf * w_ok, 0.0),
+                "w": w_ok,
+            }).groupby("task_key", sort=False).sum()
+            has_w = w_df["w"] > 0.0
+            u_mean = (w_df["uw"] / w_df["w"].where(has_w)).to_dict()
+            v_mean = (w_df["vw"] / w_df["w"].where(has_w)).to_dict()
+            u_fill = np.array([u_mean.get(tk, np.nan) for tk in p["task_key"]], dtype=np.float64)
+            v_fill = np.array([v_mean.get(tk, np.nan) for tk in p["task_key"]], dtype=np.float64)
+            uf = np.where(raw_wind_ok, uf, u_fill)
+            vf = np.where(raw_wind_ok, vf, v_fill)
+            p["u_flt"] = uf
+            p["v_flt"] = vf
+            p["wind_flt"] = np.hypot(uf, vf)
+
+        p["wind_avail"] = np.isfinite(uf) & np.isfinite(vf)
         p["seg_tail"] = uf * np.sin(b) + vf * np.cos(b)
         p["seg_cross"] = np.abs(-uf * np.cos(b) + vf * np.sin(b))
 
@@ -1102,10 +1182,18 @@ def extract_hourly_route_features(
     all_cols = HOURLY_CORE_FEATURES + TERRAIN_ROUTE_FEATURES + ERA5_LAND_FEATURES
     out = pd.DataFrame({c: cols.get(c, np.nan) for c in [*all_cols, "has_route"]}, index=task_index)
 
+    seg_cov_by_task = (
+        lead_p.assign(_ok=lead_p["raw_wind_ok"].astype(float)).groupby("task_key", sort=False)["_ok"].mean()
+        if len(lead_p) else pd.Series(dtype=float)
+    )
     diag: dict[str, Any] = {
         "levels_native_1h_share": round(native_1h_share, 4),
         "n_chip_hours": int(len(all_ct)),
         "task_window_h": win_map,
+        "all_chip_times": all_task_ct,
+        "seg_wind_cov_by_task": seg_cov_by_task,
+        "seg_wind_cov": round(float(lead_p["raw_wind_ok"].mean()), 4) if len(lead_p) else 0.0,
+        "pack_wind_cov": round(float(pack_p["raw_wind_ok"].mean()), 4) if len(pack_p) else 0.0,
     }
     if return_panels:
         diag["lead_panel"] = lead_p
@@ -1213,6 +1301,20 @@ def fit_hourly_qmaps(
                 qm = fit_quantile_map(m[cf].to_numpy(dtype=np.float64), m[ce].to_numpy(dtype=np.float64), min_pairs=min_pairs)
                 if qm is not None:
                     qmaps[f"{tname}.{c}"] = qm
+        if tname == "single" and "blh_m_fc" in m and "blh_m_era" in m:
+            nat_col = "blh_is_native_fc" if "blh_is_native_fc" in m else ("blh_is_native" if "blh_is_native" in m else None)
+            if nat_col is not None:
+                nat_mask = m[nat_col].fillna(False).to_numpy(dtype=bool)
+                s_all = m["blh_m_fc"].to_numpy(dtype=np.float64)
+                r_all = m["blh_m_era"].to_numpy(dtype=np.float64)
+                if int(nat_mask.sum()) >= min_pairs:
+                    qm_nat = fit_quantile_map(s_all[nat_mask], r_all[nat_mask], min_pairs=min_pairs)
+                    if qm_nat is not None:
+                        qmaps["single.blh_m.native"] = qm_nat
+                if int((~nat_mask).sum()) >= min_pairs:
+                    qm_par = fit_quantile_map(s_all[~nat_mask], r_all[~nat_mask], min_pairs=min_pairs)
+                    if qm_par is not None:
+                        qmaps["single.blh_m.parcel"] = qm_par
         for uc, vc, wname in wind_specs:
             if {f"{uc}_fc", f"{vc}_fc", f"{uc}_era", f"{vc}_era"} <= set(m.columns):
                 sf = np.hypot(m[f"{uc}_fc"].to_numpy(dtype=np.float64), m[f"{vc}_fc"].to_numpy(dtype=np.float64))
@@ -1249,6 +1351,20 @@ def apply_hourly_qmaps(
             return
         d = df.copy()
         for c in scalar_cols:
+            if tname == "single" and c == "blh_m" and "blh_is_native" in d and (
+                "single.blh_m.native" in qmaps or "single.blh_m.parcel" in qmaps
+            ):
+                raw_b = d["blh_m"].to_numpy(dtype=np.float64)
+                nat_mask = d["blh_is_native"].fillna(False).to_numpy(dtype=bool)
+                qm_nat = qmaps.get("single.blh_m.native") or qmaps.get("single.blh_m")
+                qm_par = qmaps.get("single.blh_m.parcel") or qmaps.get("single.blh_m")
+                vals = raw_b.copy()
+                if nat_mask.any() and qm_nat is not None:
+                    vals[nat_mask] = apply_quantile_map(raw_b[nat_mask], qm_nat)
+                if (~nat_mask).any() and qm_par is not None:
+                    vals[~nat_mask] = apply_quantile_map(raw_b[~nat_mask], qm_par)
+                d["blh_m"] = np.where(np.isfinite(vals), np.maximum(vals, 0.0), np.nan)
+                continue
             qm = qmaps.get(f"{tname}.{c}")
             if qm is not None and c in d:
                 vals = apply_quantile_map(d[c].to_numpy(dtype=np.float64), qm)

@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -610,6 +611,289 @@ def download_model_history(
         existing = _save_cache(cache_path, done_path, existing, new_frames, done_keys)
     if quota_hit:
         raise QuotaExceeded(f"Saved progress for {mid} ({quota_msg}). Re-run this cell once the hourly/daily quota resets.")
+    return existing
+
+
+def _hour_key(cid: int, ts: pd.Timestamp) -> str:
+    return f"{int(cid)}|{pd.Timestamp(ts).strftime('%Y-%m-%dT%H')}"
+
+
+def _find_missing_wind_rows(
+    targets: pd.DataFrame,
+    existing: pd.DataFrame,
+    empty_hours: set[str],
+    bad_windows: set[str],
+    bbox: tuple[float, float, float, float] | None = None,
+    min_date: str | None = None,
+) -> pd.DataFrame:
+    """Return target `(site_id, chip_id, hour, date)` rows missing from `existing` and not already
+    verified as upstream-null (`empty_hours`) or HTTP-400 out-of-grid (`bad_windows`)."""
+    cols = ["site_id", "chip_id", "hour", "date"]
+    if not len(targets):
+        return pd.DataFrame(columns=cols)
+    sub = targets[cols].drop_duplicates(["chip_id", "hour"]).copy()
+    sub["hour"] = pd.to_datetime(sub["hour"]).astype("datetime64[ns]")
+    sub["date"] = sub["hour"].dt.strftime("%Y-%m-%d")
+
+    chip_centres = {int(c): grid.chip_centre(int(c)) for c in sub["chip_id"].unique()}
+    valid_chips = {c for c, (la, lo) in chip_centres.items() if in_bbox(la, lo, bbox)}
+    sub = sub[sub["chip_id"].isin(valid_chips)]
+    if min_date:
+        sub = sub[sub["date"] >= min_date]
+    if not len(sub):
+        return pd.DataFrame(columns=cols)
+
+    have_pairs = (
+        set(zip(existing["chip_id"].astype(int), pd.to_datetime(existing["hour"]).astype("datetime64[ns]")))
+        if len(existing) else set()
+    )
+    bad_cov = _parse_covered_intervals(bad_windows)
+    keep = []
+    for cid, hr, d_str in zip(sub["chip_id"], sub["hour"], sub["date"]):
+        cid_i = int(cid)
+        ts = pd.Timestamp(hr)
+        if (cid_i, ts) in have_pairs:
+            keep.append(False)
+            continue
+        if _hour_key(cid_i, ts) in empty_hours:
+            keep.append(False)
+            continue
+        if _is_date_covered(date.fromisoformat(d_str), bad_cov.get(cid_i, ())):
+            keep.append(False)
+            continue
+        keep.append(True)
+    return sub.loc[keep].reset_index(drop=True)
+
+
+def _save_hour_backfill_state(
+    cache_path: Path,
+    empty_path: Path,
+    bad_path: Path,
+    existing: pd.DataFrame,
+    new_frames: list[pd.DataFrame],
+    empty_hours: set[str],
+    bad_windows: set[str],
+) -> pd.DataFrame:
+    """Persist updated wind parquet + verified empty-hour / bad-window sets without touching `_fetched.json`."""
+    if new_frames:
+        parts = [existing] + new_frames if len(existing) else new_frames
+        combined = pd.concat(parts, ignore_index=True).drop_duplicates(["chip_id", "hour"], keep="last")
+        tmp = cache_path.with_suffix(".parquet.tmp")
+        combined.to_parquet(tmp, index=False)
+        tmp.replace(cache_path)
+    else:
+        combined = existing
+    for path_j, vals in ((empty_path, empty_hours), (bad_path, bad_windows)):
+        tmp_j = path_j.with_suffix(".json.tmp")
+        tmp_j.write_text(json.dumps(sorted(vals)), encoding="utf-8")
+        tmp_j.replace(path_j)
+    return combined
+
+
+def download_missing_wind_hours(
+    targets: pd.DataFrame,
+    spec: dict[str, Any],
+    cache_dir: Path,
+    pause: float,
+    api_url: str = HIST_FORECAST_URL,
+    timeout: float | None = None,
+    batch_chips: int = BATCH_CHIPS,
+    workers: int = 1,
+    min_date: str | None = None,
+) -> pd.DataFrame:
+    """Idempotent hour-level wind backfill for route chip-hours missing from `<model>.parquet`.
+
+    Checks exact `(chip_id, hour)` presence in `<model>.parquet` (ignoring date-level `_fetched.json`
+    from notebook 14) and records any upstream-null `(chip_id, hour)` in `<model>_empty_hours.json`
+    so reruns immediately converge to 0 batches.
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    mid = spec["id"]
+    cache_path = cache_dir / f"{mid}.parquet"
+    empty_path = cache_dir / f"{mid}_empty_hours.json"
+    bad_path = cache_dir / f"{mid}_bad_windows.json"
+
+    local_api = is_local_api_url(api_url)
+    req_timeout = float(timeout) if timeout is not None else float(LOCAL_HTTP_TIMEOUT_S if local_api else HTTP_TIMEOUT_S)
+    eff_workers = max(1, int(workers))
+    if eff_workers > 1 and not local_api:
+        print(f"  {mid:12s}: clamping --workers {eff_workers} -> 1 for public Open-Meteo endpoint", flush=True)
+        eff_workers = 1
+
+    existing = pd.read_parquet(cache_path) if cache_path.exists() else pd.DataFrame(columns=CACHE_COLS)
+    if len(existing):
+        existing["hour"] = pd.to_datetime(existing["hour"]).astype("datetime64[ns]")
+    empty_hours: set[str] = set(json.loads(empty_path.read_text(encoding="utf-8"))) if empty_path.exists() else set()
+    bad_windows: set[str] = set(json.loads(bad_path.read_text(encoding="utf-8"))) if bad_path.exists() else set()
+
+    missing_rows = _find_missing_wind_rows(
+        targets, existing, empty_hours, bad_windows, bbox=spec["bbox"], min_date=min_date,
+    )
+    if not len(missing_rows):
+        print(f"  {mid:12s}: route wind cache complete ({len(existing):,} chip-hours)", flush=True)
+        return existing
+
+    needed_hours: dict[int, set[pd.Timestamp]] = {
+        int(cid): set(pd.to_datetime(grp["hour"]).astype("datetime64[ns]"))
+        for cid, grp in missing_rows.groupby("chip_id")
+    }
+    batches = _plan_batches(missing_rows, bad_windows, batch_chips=batch_chips)
+    if not batches:
+        return existing
+
+    chip_centres = {int(c): grid.chip_centre(int(c)) for c in missing_rows["chip_id"].unique()}
+    req_vars = ",".join(_vars_for_model(spec))
+    since_tag = f", >={min_date}" if min_date else ""
+    mode_tag = f", local w={eff_workers}" if local_api else ""
+    print(
+        f"  {mid:12s} ({spec['slug']}): backfilling {len(batches)} batches "
+        f"({missing_rows['chip_id'].nunique()} chips, {len(missing_rows):,} missing chip-hours{since_tag}{mode_tag})...",
+        flush=True,
+    )
+
+    def _null_hours_for_chip(cid_one: int, s0_s: str, s1_s: str, df_chip: pd.DataFrame) -> set[str]:
+        w_lo = pd.Timestamp(s0_s)
+        w_hi = pd.Timestamp(s1_s) + pd.Timedelta(hours=23)
+        req_in_win = {h for h in needed_hours.get(cid_one, set()) if w_lo <= h <= w_hi}
+        got_in_win = set(pd.to_datetime(df_chip["hour"]).astype("datetime64[ns]")) if len(df_chip) else set()
+        return {_hour_key(cid_one, h) for h in (req_in_win - got_in_win)}
+
+    def _fetch_one(batch_item: tuple[int, str, str, list[int]]) -> dict[str, Any]:
+        idx_b, s0, s1, chips = batch_item
+        lats = ",".join(f"{chip_centres[c][0]:.4f}" for c in chips)
+        lons = ",".join(f"{chip_centres[c][1]:.4f}" for c in chips)
+        frames_out: list[pd.DataFrame] = []
+        null_out: set[str] = set()
+        bad_out: set[str] = set()
+        errs_out: list[str] = []
+        saw_429 = False
+        try:
+            data = _http_get_json({
+                "latitude": lats, "longitude": lons,
+                "start_date": s0, "end_date": s1,
+                "hourly": req_vars, "models": spec["slug"],
+                "wind_speed_unit": "ms", "timezone": "UTC",
+            }, base_url=api_url, timeout=req_timeout)
+            items = data if isinstance(data, list) else [data]
+            if len(items) == len(chips):
+                for c, it in zip(chips, items):
+                    df_c = _parse_batch_response([it], [c], spec, needed_hours)
+                    if len(df_c):
+                        frames_out.append(df_c)
+                    null_out.update(_null_hours_for_chip(c, s0, s1, df_c))
+            return {"idx": idx_b, "frames": frames_out, "nulls": null_out, "bad": bad_out, "errs": errs_out, "quota": None, "saw_429": False}
+        except QuotaExceeded as exc:
+            return {"idx": idx_b, "frames": frames_out, "nulls": null_out, "bad": bad_out, "errs": errs_out, "quota": str(exc), "saw_429": True}
+        except Exception as exc:
+            if "429" in str(exc):
+                saw_429 = True
+            if "HTTP 400" in str(exc) and len(chips) > 1:
+                for c in chips:
+                    try:
+                        la, lo = chip_centres[c]
+                        d1 = _http_get_json({
+                            "latitude": f"{la:.4f}", "longitude": f"{lo:.4f}",
+                            "start_date": s0, "end_date": s1,
+                            "hourly": req_vars, "models": spec["slug"],
+                            "wind_speed_unit": "ms", "timezone": "UTC",
+                        }, base_url=api_url, timeout=req_timeout)
+                        it1 = d1[0] if isinstance(d1, list) and d1 else d1
+                        df1 = _parse_batch_response([it1], [c], spec, needed_hours)
+                        if len(df1):
+                            frames_out.append(df1)
+                        null_out.update(_null_hours_for_chip(c, s0, s1, df1))
+                    except QuotaExceeded as qexc:
+                        return {"idx": idx_b, "frames": frames_out, "nulls": null_out, "bad": bad_out, "errs": errs_out, "quota": str(qexc), "saw_429": True}
+                    except Exception as exc1:
+                        if "HTTP 400" in str(exc1):
+                            bad_out.add(f"{c}|{s0}|{s1}")
+                        errs_out.append(f"chip {c} ({s0}..{s1}) skipped: {exc1}")
+                    if pause > 0:
+                        time.sleep(pause)
+                return {"idx": idx_b, "frames": frames_out, "nulls": null_out, "bad": bad_out, "errs": errs_out, "quota": None, "saw_429": saw_429}
+            if "HTTP 400" in str(exc):
+                for c in chips:
+                    bad_out.add(f"{c}|{s0}|{s1}")
+            errs_out.append(f"batch {idx_b} ({s0}..{s1}) skipped: {exc}")
+            return {"idx": idx_b, "frames": frames_out, "nulls": null_out, "bad": bad_out, "errs": errs_out, "quota": None, "saw_429": saw_429}
+
+    new_frames: list[pd.DataFrame] = []
+    quota_hit = False
+    quota_msg = ""
+    consecutive_429 = 0
+    n_err = 0
+
+    def _consume(res: dict[str, Any], done_count: int) -> bool:
+        nonlocal existing, new_frames, quota_hit, quota_msg, consecutive_429, n_err
+        if res["frames"]:
+            new_frames.extend(res["frames"])
+        empty_hours.update(res["nulls"])
+        bad_windows.update(res["bad"])
+        for em in res["errs"]:
+            n_err += 1
+            if n_err <= 5:
+                print(f"    {em}", flush=True)
+        if res["quota"]:
+            quota_hit = True
+            quota_msg = res["quota"]
+            return True
+        if res["saw_429"]:
+            consecutive_429 += 1
+            if consecutive_429 >= 2:
+                quota_hit = True
+                quota_msg = f"repeated HTTP 429 at batch {res['idx']}/{len(batches)}"
+                return True
+        else:
+            consecutive_429 = 0
+        if done_count % CHECKPOINT_EVERY == 0 or done_count == len(batches):
+            existing = _save_hour_backfill_state(
+                cache_path, empty_path, bad_path, existing, new_frames, empty_hours, bad_windows,
+            )
+            new_frames = []
+            print(f"    {mid:12s}: {done_count}/{len(batches)} batches saved ({len(existing):,} chip-hours)", flush=True)
+        return False
+
+    indexed_batches = [(i, s0, s1, ch) for i, (s0, s1, ch) in enumerate(batches, 1)]
+    if eff_workers == 1:
+        for item in indexed_batches:
+            res = _fetch_one(item)
+            if _consume(res, item[0]):
+                break
+            if pause > 0:
+                time.sleep(pause)
+    else:
+        done_count = 0
+        max_in_flight = eff_workers * 2
+        it_b = iter(indexed_batches)
+        in_flight = set()
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            for _ in range(min(max_in_flight, len(indexed_batches))):
+                nxt = next(it_b, None)
+                if nxt is not None:
+                    in_flight.add(pool.submit(_fetch_one, nxt))
+            while in_flight:
+                done_futs, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                stop_now = False
+                for fut in done_futs:
+                    done_count += 1
+                    if _consume(fut.result(), done_count):
+                        stop_now = True
+                if stop_now:
+                    for fut in in_flight:
+                        fut.cancel()
+                    break
+                while len(in_flight) < max_in_flight:
+                    nxt = next(it_b, None)
+                    if nxt is None:
+                        break
+                    in_flight.add(pool.submit(_fetch_one, nxt))
+
+    if new_frames or quota_hit or empty_hours or bad_windows:
+        existing = _save_hour_backfill_state(
+            cache_path, empty_path, bad_path, existing, new_frames, empty_hours, bad_windows,
+        )
+    if quota_hit:
+        raise QuotaExceeded(f"Saved wind backfill progress for {mid} ({quota_msg}). Re-run after quota reset.")
     return existing
 
 
