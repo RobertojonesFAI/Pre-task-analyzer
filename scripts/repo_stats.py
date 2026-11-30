@@ -248,7 +248,7 @@ def markdown(s, sites, n_cells):
              "![Sites and weather chips](coverage_world.png)", "",
              "Interactive maps (GitHub draws them): [sites](sites.geojson), [weather chips](chips.geojson)"
              + (f", [the {n_cells:,} cells crossed most often, by how often pilots found a climb](thermal_cells.geojson)" if n_cells else "")
-             + ". Close-ups: [Europe](coverage_europe.png), [the Americas](coverage_americas.png).", "",
+             + ". Close-ups: [Europe](coverage_europe.png), [the Americas](coverage_americas.png); 30 m terrain showcase: [DEM.md](DEM.md).", "",
              "## Totals", "", "| | |", "|---|---|"]
     labels = [("competitions", "Competitions"), ("tasks", "Tasks"), ("tasks_with_results", "Tasks with results"),
               ("results", "Results"), ("pilots", "Pilots"), ("tracks", "IGC tracks"), ("unique_tracks", "Unique tracks"),
