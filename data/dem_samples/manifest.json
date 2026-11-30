@@ -1,0 +1,80 @@
+[
+  {
+    "slug": "valle_de_bravo",
+    "title": "Valle de Bravo, Mexico",
+    "subtitle": "Volcanic plateau, mesa canyons & Lake Avandaro (10 comps, 3,705 flights)",
+    "tif_name": "valle_de_bravo.tif",
+    "tif_mb": 1.301012,
+    "sample_bounds": [
+      18.965,
+      19.285,
+      -100.275,
+      -99.955
+    ],
+    "sample_shape": [
+      1152,
+      1152
+    ],
+    "span_ns_km": 28.9,
+    "span_ew_km": 27.3,
+    "n_cells": 676,
+    "n_chips": 4,
+    "elev_min_m": 1085,
+    "elev_max_m": 3084,
+    "max_relief_5km_m": 1312,
+    "p95_slope_p90_deg": 39.5,
+    "max_ridge_share_pct": 54.9
+  },
+  {
+    "slug": "annecy",
+    "title": "Annecy, French Alps",
+    "subtitle": "Glacial trough lake, limestone cliffs & pre-Alpine ridges",
+    "tif_name": "annecy.tif",
+    "tif_mb": 1.500454,
+    "sample_bounds": [
+      45.695,
+      45.995,
+      6.015,
+      6.415
+    ],
+    "sample_shape": [
+      1080,
+      1440
+    ],
+    "span_ns_km": 26.7,
+    "span_ew_km": 26.4,
+    "n_cells": 816,
+    "n_chips": 6,
+    "elev_min_m": 374,
+    "elev_max_m": 2316,
+    "max_relief_5km_m": 1801,
+    "p95_slope_p90_deg": 51.9,
+    "max_ridge_share_pct": 65.4
+  },
+  {
+    "slug": "king_mountain",
+    "title": "King Mountain, Idaho",
+    "subtitle": "Lost River Range fault scarp & Big Lost River Valley (Moore, ID)",
+    "tif_name": "king_mountain.tif",
+    "tif_mb": 1.258976,
+    "sample_bounds": [
+      43.615,
+      43.915,
+      -113.495,
+      -113.095
+    ],
+    "sample_shape": [
+      1080,
+      1440
+    ],
+    "span_ns_km": 26.7,
+    "span_ew_km": 27.3,
+    "n_cells": 816,
+    "n_chips": 4,
+    "elev_min_m": 1581,
+    "elev_max_m": 3281,
+    "max_relief_5km_m": 1518,
+    "p95_slope_p90_deg": 42.9,
+    "max_ridge_share_pct": 59.3
+  }
+]

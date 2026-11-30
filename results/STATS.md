@@ -4,7 +4,7 @@ Generated from the database by `scripts/repo_stats.py` (notebook 12) on 2026-11-
 
 ![Sites and weather chips](coverage_world.png)
 
-Interactive maps (GitHub draws them): [sites](sites.geojson), [weather chips](chips.geojson), [the 5,000 cells crossed most often, by how often pilots found a climb](thermal_cells.geojson). Close-ups: [Europe](coverage_europe.png), [the Americas](coverage_americas.png).
+Interactive maps (GitHub draws them): [sites](sites.geojson), [weather chips](chips.geojson), [the 5,000 cells crossed most often, by how often pilots found a climb](thermal_cells.geojson). Close-ups: [Europe](coverage_europe.png), [the Americas](coverage_americas.png); 30 m terrain showcase: [DEM.md](DEM.md).
 
 ## Totals
 
