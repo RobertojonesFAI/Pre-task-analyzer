@@ -90,6 +90,30 @@ THERMAL_SUB_FEATURES = [
     "mc_sub_margin_ccc_h", "mc_sub_margin_end_h", "mc_sub_margin_enc_h",
 ]
 
+SLIM_THERMAL_SUB_FEATURES = [
+    "pred_core60_lead_mean", "pred_core60_lead_min", "pred_core60_pack_mean",
+    "pred_usable_lead_mean", "pred_usable_lead_min",
+    "pred_p_climb_low_mean",
+    "mc_sub_speed_lead_kmh", "mc_sub_margin_lead_h", "mc_sub_margin_pack_h", "mc_sub_unflyable_share",
+]
+assert set(SLIM_THERMAL_SUB_FEATURES) <= set(THERMAL_SUB_FEATURES)
+
+STEP_GAIN_PREV: dict[str, str] = {
+    "M0_baseline_strict": "M0_baseline",
+    "M1_task_v1_5h": "M0_baseline",
+    "M1_task_v1_strict": "M0_baseline_strict",
+    "M2_hourly_1h": "M1_task_v1_strict",
+    "M3_forecast_compat": "M2_hourly_1h",
+    "M3_terrain_land": "M3_forecast_compat",
+    "M3_slim_no_sub": "M1_task_v1_strict",
+    "M4_forecast_compat": "M3_forecast_compat",
+    "M4_thermal_mc": "M3_terrain_land",
+    "M4_slim": "M3_slim_no_sub",
+    "M5_pilot_agg": "M4_thermal_mc",
+    "M5_blend": "M4_thermal_mc",
+    "M5_slim_blend": "M4_slim",
+}
+
 GLIDER_ORD = {"CCC": 5.0, "EN-D": 4.0, "EN-C": 3.0, "EN-B": 2.0, "EN-A": 1.0}
 GLIDER_VBAR_MS = {"CCC": 63.0 / 3.6, "EN-D": 58.0 / 3.6, "EN-C": 53.0 / 3.6, "EN-B": 48.0 / 3.6, "EN-A": 44.0 / 3.6}
 
@@ -125,21 +149,35 @@ def make_task_regressor(n_estimators: int = 400, seed: int = 7):
         )
 
 
-def make_sub_regressor(n_estimators: int = 250, seed: int = 7):
+def make_sub_regressor(
+    n_estimators: int = 250,
+    seed: int = 7,
+    regularized: bool = False,
+    n_rows: int | None = None,
+):
+    target_mc = 50 if regularized else 25
+    mc = min(target_mc, max(10, int(n_rows) // 8)) if n_rows is not None else target_mc
+    leaves = 15 if regularized else 31
+    depth = 4 if regularized else -1
+    reg_l2 = 5.0 if regularized else 1.0
+    reg_l1 = 0.5 if regularized else 0.0
+    n_est = min(n_estimators, 180) if regularized else n_estimators
     try:
         import lightgbm as lgb
 
         return lgb.LGBMRegressor(
-            n_estimators=n_estimators, learning_rate=0.04, num_leaves=31, min_child_samples=25,
-            subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0,
+            n_estimators=n_est, learning_rate=0.04, num_leaves=leaves, max_depth=depth,
+            min_child_samples=mc, subsample=0.8, subsample_freq=1,
+            colsample_bytree=0.75 if regularized else 0.8, reg_alpha=reg_l1, reg_lambda=reg_l2,
             random_state=seed, verbose=-1,
         )
     except ImportError:
         from sklearn.ensemble import HistGradientBoostingRegressor
 
         return HistGradientBoostingRegressor(
-            max_iter=min(n_estimators, 180), learning_rate=0.05, max_leaf_nodes=31,
-            min_samples_leaf=25, random_state=seed,
+            max_iter=min(n_est, 180), learning_rate=0.04 if regularized else 0.05,
+            max_leaf_nodes=leaves, max_depth=4 if regularized else None,
+            min_samples_leaf=mc, l2_regularization=reg_l2, random_state=seed,
         )
 
 
@@ -179,20 +217,34 @@ def make_pilot_regressor(n_estimators: int = 350, seed: int = 7):
         )
 
 
-def make_binary_classifier(n_estimators: int = 250, min_child: int = 100, seed: int = 7):
+def make_binary_classifier(
+    n_estimators: int = 250,
+    min_child: int = 100,
+    seed: int = 7,
+    regularized: bool = False,
+    n_rows: int | None = None,
+):
+    mc = min(min_child, max(10, int(n_rows) // 8)) if n_rows is not None else min_child
+    leaves = 15 if regularized else 31
+    depth = 4 if regularized else -1
+    reg_l2 = 5.0 if regularized else 0.0
+    n_est = min(n_estimators, 180) if regularized else n_estimators
     try:
         import lightgbm as lgb
 
         return lgb.LGBMClassifier(
-            n_estimators=n_estimators, learning_rate=0.04, num_leaves=31, min_child_samples=min_child,
-            subsample=0.8, subsample_freq=1, colsample_bytree=0.8, random_state=seed, verbose=-1,
+            n_estimators=n_est, learning_rate=0.04, num_leaves=leaves, max_depth=depth,
+            min_child_samples=mc, subsample=0.8, subsample_freq=1,
+            colsample_bytree=0.75 if regularized else 0.8, reg_lambda=reg_l2,
+            random_state=seed, verbose=-1,
         )
     except ImportError:
         from sklearn.ensemble import HistGradientBoostingClassifier
 
         return HistGradientBoostingClassifier(
-            max_iter=min(n_estimators, 160), learning_rate=0.05, max_leaf_nodes=31,
-            min_samples_leaf=min(min_child, 50), random_state=seed,
+            max_iter=min(n_est, 160), learning_rate=0.04 if regularized else 0.05,
+            max_leaf_nodes=leaves, max_depth=4 if regularized else None,
+            min_samples_leaf=min(mc, 50), l2_regularization=reg_l2, random_state=seed,
         )
 
 
@@ -406,8 +458,9 @@ def load_thermal_sub_datasets(
 class ThermalSubBundle:
     """Holds the three leakage-free thermal sub-models fitted strictly on a training fold."""
 
-    def __init__(self, seed: int = 7) -> None:
+    def __init__(self, seed: int = 7, regularized: bool = False) -> None:
         self.seed = seed
+        self.regularized = regularized
         self.core60_model: Any = None
         self.core60_feats: list[str] = []
         self.ceiling_model: Any = None
@@ -434,7 +487,9 @@ class ThermalSubBundle:
             cands = [c for c in SUB_WX_FEATURES + ["chip_elev_mean", "chip_elev_std", "chip_relief_5km"] if c in d_c and d_c[c].notna().any()]
             if cands:
                 self.core60_feats = cands
-                self.core60_model = make_sub_regressor(n_estimators=220, seed=self.seed)
+                self.core60_model = make_sub_regressor(
+                    n_estimators=220, seed=self.seed, regularized=self.regularized, n_rows=len(d_c),
+                )
                 self.core60_model.fit(d_c[cands], d_c["core60_p75_ms"].to_numpy(dtype=np.float64))
 
         # 2. Ceiling ASL residual relative to min(BLH, LCL)
@@ -443,7 +498,9 @@ class ThermalSubBundle:
             cands = [c for c in SUB_WX_FEATURES + ["chip_elev_mean", "chip_elev_std", "chip_relief_5km"] if c in d_z and d_z[c].notna().any()]
             if cands:
                 self.ceiling_feats = cands
-                self.ceiling_model = make_sub_regressor(n_estimators=220, seed=self.seed)
+                self.ceiling_model = make_sub_regressor(
+                    n_estimators=220, seed=self.seed, regularized=self.regularized, n_rows=len(d_z),
+                )
                 self.ceiling_model.fit(d_z[cands], d_z["ceiling_resid_m"].to_numpy(dtype=np.float64))
 
         # 3. Crossing climb probability
@@ -455,7 +512,9 @@ class ThermalSubBundle:
             ]
             if cands:
                 self.climb_feats = cands
-                self.climb_model = make_binary_classifier(n_estimators=200, min_child=150, seed=self.seed)
+                self.climb_model = make_binary_classifier(
+                    n_estimators=200, min_child=150, seed=self.seed, regularized=self.regularized, n_rows=len(d_p),
+                )
                 self.climb_model.fit(d_p[cands], d_p["climb"].to_numpy(dtype=np.int8))
 
         return self
@@ -560,6 +619,50 @@ class ThermalSubBundle:
             if c not in out:
                 out[c] = np.nan
         return out[THERMAL_SUB_FEATURES]
+
+
+def compute_oof_sub_features(
+    tr_base: pd.DataFrame,
+    sub_data: dict[str, pd.DataFrame],
+    lead_panel: pd.DataFrame,
+    pack_panel: pd.DataFrame,
+    task_window_h: dict[str, float],
+    split_col: str,
+    seed: int = 7,
+    regularized: bool = False,
+    fallback_bundle: ThermalSubBundle | None = None,
+) -> pd.DataFrame:
+    """Strictly out-of-fold sub-model features on `tr_base` via inner 3-fold `GroupKFold`."""
+    n_tr_g = tr_base[split_col].nunique()
+    if n_tr_g >= 3 and any(len(v) > 0 for v in sub_data.values()):
+        parts: list[pd.DataFrame] = []
+        inner_gkf = GroupKFold(n_splits=min(3, n_tr_g))
+        for k_i, (itr, ite) in enumerate(inner_gkf.split(tr_base, groups=tr_base[split_col])):
+            itr_groups = set(tr_base.iloc[itr][split_col].unique())
+            ite_keys = set(tr_base.iloc[ite]["task_key"])
+            ib = ThermalSubBundle(seed=seed + 100 + k_i, regularized=regularized).fit(
+                sub_data, group_col=split_col, train_groups=itr_groups,
+            )
+            parts.append(
+                ib.predict_task_features(
+                    lead_panel[lead_panel["task_key"].isin(ite_keys)],
+                    pack_panel[pack_panel["task_key"].isin(ite_keys)],
+                    pd.Index(tr_base.iloc[ite]["task_key"]),
+                    task_window_h,
+                )
+            )
+        return pd.concat(parts).reindex(tr_base["task_key"])
+
+    bundle = fallback_bundle or ThermalSubBundle(seed=seed, regularized=regularized).fit(
+        sub_data, group_col=split_col, train_groups=set(tr_base[split_col].unique()),
+    )
+    tr_keys = set(tr_base["task_key"])
+    return bundle.predict_task_features(
+        lead_panel[lead_panel["task_key"].isin(tr_keys)],
+        pack_panel[pack_panel["task_key"].isin(tr_keys)],
+        pd.Index(tr_base["task_key"]),
+        task_window_h,
+    )
 
 
 # ── Pilot-Level Table & Model (M5, ~173k results -> aggregated goal share) ───
@@ -686,37 +789,64 @@ def _attach_pilot_task_features(
     task_df: pd.DataFrame,
     task_feat_cols: list[str],
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Join task-level features onto pilot rows and compute pilot x weather interactions."""
-    use_task = [c for c in task_feat_cols if c in task_df and c not in pilot_df.columns]
-    extra_cols = [c for c in ("mc_sub_margin_ccc_h", "mc_sub_margin_end_h", "mc_sub_margin_enc_h",
-                              "mc_rad_margin_lead_h", "mc_rad_margin_pack_h", "tail_lead_min_leg")
-                  if c in task_df and c not in use_task and c not in pilot_df.columns]
-    m = pilot_df.merge(task_df[["task_key", *use_task, *extra_cols]], on="task_key", how="inner")
+    """Join strictly `task_feat_cols` onto pilot rows and compute pilot x weather interactions.
 
-    # Class-matched MacCready margin interaction.
+    Never imports columns outside `task_feat_cols`, so slim or `v1_strict` models cannot
+    accidentally train or leak on extra columns sitting on `task_df`.
+    """
+    use_task = [c for c in task_feat_cols if c in task_df and c not in pilot_df.columns]
+    m = pilot_df.merge(task_df[["task_key", *use_task]], on="task_key", how="inner")
+
     gc = m["glider_class"].fillna("")
-    ccc_m = m["mc_sub_margin_ccc_h"] if "mc_sub_margin_ccc_h" in m else m.get("mc_rad_margin_lead_h", pd.Series(np.nan, index=m.index))
-    end_m = m["mc_sub_margin_end_h"] if "mc_sub_margin_end_h" in m else ccc_m
-    enc_m = m["mc_sub_margin_enc_h"] if "mc_sub_margin_enc_h" in m else m.get("mc_rad_margin_pack_h", ccc_m)
-    m["pilot_mc_margin_h"] = np.where(gc == "CCC", ccc_m, np.where(gc == "EN-D", end_m, enc_m))
+    has_mc = any(c in m.columns for c in ("mc_sub_margin_ccc_h", "mc_sub_margin_lead_h", "mc_rad_margin_lead_h"))
+    if has_mc:
+        ccc_m = (
+            m["mc_sub_margin_ccc_h"] if "mc_sub_margin_ccc_h" in m
+            else (m["mc_sub_margin_lead_h"] if "mc_sub_margin_lead_h" in m else m["mc_rad_margin_lead_h"])
+        )
+        end_m = m["mc_sub_margin_end_h"] if "mc_sub_margin_end_h" in m else ccc_m
+        enc_m = (
+            m["mc_sub_margin_enc_h"] if "mc_sub_margin_enc_h" in m
+            else (m["mc_sub_margin_pack_h"] if "mc_sub_margin_pack_h" in m else m.get("mc_rad_margin_pack_h", ccc_m))
+        )
+        m["pilot_mc_margin_h"] = np.where(gc == "CCC", ccc_m, np.where(gc == "EN-D", end_m, enc_m))
+    else:
+        m["pilot_mc_margin_h"] = np.nan
 
     vbar = gc.map(GLIDER_VBAR_MS).fillna(GLIDER_VBAR_MS["EN-D"]).to_numpy(dtype=np.float64)
-    tail_min = m["tail_lead_min_leg"].to_numpy(dtype=np.float64) if "tail_lead_min_leg" in m else np.full(len(m), np.nan)
-    m["pilot_headwind_penetration"] = vbar + tail_min
+    tail_col = next(
+        (c for c in ("tail_lead_min_leg", "v1_tailwind_100", "tailwind_100", "tail_lead_mean") if c in m.columns),
+        None,
+    )
+    if tail_col is not None:
+        m["pilot_headwind_penetration"] = vbar + m[tail_col].to_numpy(dtype=np.float64)
+    else:
+        m["pilot_headwind_penetration"] = np.nan
 
     feat_cols = list(dict.fromkeys(c for c in PILOT_FEATURES + task_feat_cols if c in m and m[c].notna().any()))
     return m, feat_cols
 
 
 class PilotModelBundle:
-    """Pilot-level goal probability (calibrated) + goal-speed regressor aggregated to tasks."""
+    """Pilot-level goal probability (calibrated) + optional goal-speed regressor aggregated to tasks."""
 
-    def __init__(self, seed: int = 7) -> None:
+    def __init__(self, seed: int = 7, fit_speed: bool = True) -> None:
         self.seed = seed
+        self.fit_speed = fit_speed
         self.goal_model: Any = None
         self.goal_cal: IsotonicRegression | None = None
         self.speed_model: Any = None
         self.feat_cols: list[str] = []
+        self.train_oof_task_goal_: pd.Series = pd.Series(dtype=float)
+        self.train_oof_task_speed_: pd.Series = pd.Series(dtype=float)
+
+    def calibration_knots(self) -> dict[str, list[float]] | None:
+        if self.goal_cal is None or not hasattr(self.goal_cal, "X_thresholds_"):
+            return None
+        return {
+            "x": [round(float(v), 6) for v in self.goal_cal.X_thresholds_],
+            "y": [round(float(v), 6) for v in self.goal_cal.y_thresholds_],
+        }
 
     def fit(
         self,
@@ -732,35 +862,73 @@ class PilotModelBundle:
         w_goal = 1.0 / np.maximum(m["launched"].to_numpy(dtype=np.float64), 1.0)
         y_goal = m["in_goal"].to_numpy(dtype=np.int8)
 
-        # In-fold probability calibration via inner 3-fold GroupKFold on training events.
+        # In-fold probability calibration via inner 3-fold GroupKFold on training groups,
+        # simultaneously producing leak-free `train_oof_task_goal_` (and `train_oof_task_speed_`)
+        # so meta-blend weight selection requires zero extra nested `PilotModelBundle` fits.
         groups = m[group_col].astype(str).to_numpy()
         n_grp = len(np.unique(groups))
         if n_grp >= 3 and len(np.unique(y_goal)) == 2:
+            k_in = min(3, n_grp)
             oof_raw = np.full(len(m), np.nan, dtype=np.float64)
-            gkf = GroupKFold(n_splits=min(3, n_grp))
-            for itr, ite in gkf.split(m, groups=groups):
-                if len(np.unique(y_goal[itr])) < 2:
-                    continue
-                clf_i = make_pilot_classifier(n_estimators=220, seed=self.seed)
-                clf_i.fit(m.iloc[itr][feats], y_goal[itr], sample_weight=w_goal[itr])
-                oof_raw[ite] = clf_i.predict_proba(m.iloc[ite][feats])[:, 1]
+            oof_spd = np.full(len(m), np.nan, dtype=np.float64)
+            fold_id = np.full(len(m), -1, dtype=np.int8)
+            gkf = GroupKFold(n_splits=k_in)
+            for f_idx, (itr, ite) in enumerate(gkf.split(m, groups=groups)):
+                fold_id[ite] = f_idx
+                if len(np.unique(y_goal[itr])) >= 2:
+                    clf_i = make_pilot_classifier(n_estimators=220, seed=self.seed + f_idx)
+                    clf_i.fit(m.iloc[itr][feats], y_goal[itr], sample_weight=w_goal[itr])
+                    oof_raw[ite] = clf_i.predict_proba(m.iloc[ite][feats])[:, 1]
+                if self.fit_speed:
+                    itr_df = m.iloc[itr]
+                    fin_i = itr_df[itr_df["pilot_kmh"].notna()]
+                    if len(fin_i) >= 40:
+                        n_fi = fin_i.groupby("task_key")["pilot_kmh"].transform("size").to_numpy(dtype=np.float64)
+                        spd_i = make_pilot_regressor(n_estimators=220, seed=self.seed + f_idx)
+                        spd_i.fit(fin_i[feats], fin_i["pilot_kmh"].to_numpy(dtype=np.float64), sample_weight=1.0 / np.maximum(n_fi, 1.0))
+                        oof_spd[ite] = np.clip(spd_i.predict(m.iloc[ite][feats]), 5.0, 80.0)
+
             ok = np.isfinite(oof_raw)
             if ok.sum() >= 50:
                 iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
                 iso.fit(oof_raw[ok], y_goal[ok], sample_weight=w_goal[ok])
                 self.goal_cal = iso
 
+                oof_cal = oof_raw.copy()
+                for f_idx in range(k_in):
+                    tr_cal = ok & (fold_id != f_idx)
+                    te_cal = ok & (fold_id == f_idx)
+                    if tr_cal.sum() >= 30 and te_cal.any():
+                        iso_f = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
+                        iso_f.fit(oof_raw[tr_cal], y_goal[tr_cal], sample_weight=w_goal[tr_cal])
+                        oof_cal[te_cal] = iso_f.predict(oof_raw[te_cal])
+                oof_cal = np.clip(oof_cal, 0.0, 1.0)
+            else:
+                oof_cal = np.clip(oof_raw, 0.0, 1.0)
+
+            tmp_g = pd.DataFrame({"task_key": m["task_key"].to_numpy(), "p": oof_cal})
+            self.train_oof_task_goal_ = tmp_g.dropna(subset=["p"]).groupby("task_key", sort=False)["p"].mean()
+
+            if self.fit_speed and np.isfinite(oof_spd).any():
+                tmp_s = pd.DataFrame({
+                    "task_key": m["task_key"].to_numpy(),
+                    "rating_before": m["rating_before"].to_numpy(dtype=np.float64),
+                    "s": oof_spd,
+                }).dropna(subset=["s"])
+                top3_tr = tmp_s.sort_values(["task_key", "rating_before"], ascending=[True, False]).groupby("task_key", sort=False).head(3)
+                self.train_oof_task_speed_ = top3_tr.groupby("task_key", sort=False)["s"].mean()
+
         if len(np.unique(y_goal)) == 2:
             self.goal_model = make_pilot_classifier(n_estimators=350, seed=self.seed)
             self.goal_model.fit(m[feats], y_goal, sample_weight=w_goal)
 
-        # Pilot speed model on goal finishers (weighted equally per task).
-        fin = m[m["pilot_kmh"].notna()].copy()
-        if len(fin) >= 40:
-            n_fin = fin.groupby("task_key")["pilot_kmh"].transform("size").to_numpy(dtype=np.float64)
-            w_spd = 1.0 / np.maximum(n_fin, 1.0)
-            self.speed_model = make_pilot_regressor(n_estimators=320, seed=self.seed)
-            self.speed_model.fit(fin[feats], fin["pilot_kmh"].to_numpy(dtype=np.float64), sample_weight=w_spd)
+        if self.fit_speed:
+            fin = m[m["pilot_kmh"].notna()].copy()
+            if len(fin) >= 40:
+                n_fin = fin.groupby("task_key")["pilot_kmh"].transform("size").to_numpy(dtype=np.float64)
+                w_spd = 1.0 / np.maximum(n_fin, 1.0)
+                self.speed_model = make_pilot_regressor(n_estimators=320, seed=self.seed)
+                self.speed_model.fit(fin[feats], fin["pilot_kmh"].to_numpy(dtype=np.float64), sample_weight=w_spd)
         return self
 
     def predict(
@@ -942,6 +1110,37 @@ def _cv_task_only(
     return pred_k, pred_g
 
 
+def _oof_task_goal_and_speed(
+    tr_df: pd.DataFrame,
+    feats: list[str],
+    split_col: str,
+    seed: int = 7,
+    need_speed: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fast inner 3-fold OOF task-level predictions (`in_tg`, optional `in_tk`) for convex blend fitting."""
+    n_tr_g = tr_df[split_col].nunique()
+    in_tg = np.full(len(tr_df), np.nan, dtype=np.float64)
+    in_tk = np.full(len(tr_df), np.nan, dtype=np.float64)
+    if n_tr_g < 3:
+        return in_tg, in_tk
+    in_gkf = GroupKFold(n_splits=min(3, n_tr_g))
+    for itr, ite in in_gkf.split(tr_df, groups=tr_df[split_col]):
+        itr_df = tr_df.iloc[itr]
+        ite_df = tr_df.iloc[ite]
+        ig = itr_df.dropna(subset=["goal_share"])
+        if len(ig) >= 10:
+            m_ig = make_task_regressor(n_estimators=220, seed=seed)
+            m_ig.fit(ig[feats], ig["goal_share"])
+            in_tg[ite] = np.clip(m_ig.predict(ite_df[feats]), 0.0, 1.0)
+        if need_speed:
+            ik = itr_df.dropna(subset=["winner_kmh"])
+            if len(ik) >= 10:
+                m_ik = make_task_regressor(n_estimators=220, seed=seed)
+                m_ik.fit(ik[feats], ik["winner_kmh"])
+                in_tk[ite] = m_ik.predict(ite_df[feats])
+    return in_tg, in_tk
+
+
 def run_ablation_cv(
     t_df: pd.DataFrame,
     v1_feats: list[str],
@@ -954,19 +1153,25 @@ def run_ablation_cv(
     n_splits: int = 5,
     seed: int = 7,
 ) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], pd.DataFrame, dict[str, Any]]:
-    """Run the complete M0..M5 ablation ladder strictly inside identical `split_col` folds."""
+    """Run the complete M0..M5 + slim ablation ladder strictly inside identical `split_col` folds."""
     base_v0 = [f for f in TB.FEATURES if f in t_df and t_df[f].notna().any()]
     base_strict = [f for f in STRICT_BASE_FEATURES if f in t_df and t_df[f].notna().any()]
     m2_feats = base_strict + [f for f in RW.HOURLY_CORE_FEATURES if f in t_df and t_df[f].notna().any()]
     m3_fc_feats = m2_feats + [f for f in RW.TERRAIN_ROUTE_FEATURES if f in t_df and t_df[f].notna().any()]
     m3_full_feats = m3_fc_feats + [f for f in RW.ERA5_LAND_FEATURES if f in t_df and t_df[f].notna().any()]
+    m3_slim_feats = base_strict + [
+        f for f in RW.SLIM_HOURLY_FEATURES + RW.SLIM_TERRAIN_FEATURES if f in t_df and t_df[f].notna().any()
+    ]
 
     preds: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     preds["M0_baseline"] = _cv_task_only(t_df, base_v0, split_col, n_splits=n_splits, seed=seed)
+    preds["M0_baseline_strict"] = _cv_task_only(t_df, base_strict, split_col, n_splits=n_splits, seed=seed)
     preds["M1_task_v1_5h"] = _cv_task_only(t_df, base_v0 + v1_feats, split_col, n_splits=n_splits, seed=seed)
+    preds["M1_task_v1_strict"] = _cv_task_only(t_df, base_strict + v1_feats, split_col, n_splits=n_splits, seed=seed)
     preds["M2_hourly_1h"] = _cv_task_only(t_df, m2_feats, split_col, n_splits=n_splits, seed=seed)
     preds["M3_forecast_compat"] = _cv_task_only(t_df, m3_fc_feats, split_col, n_splits=n_splits, seed=seed)
     preds["M3_terrain_land"] = _cv_task_only(t_df, m3_full_feats, split_col, n_splits=n_splits, seed=seed)
+    preds["M3_slim_no_sub"] = _cv_task_only(t_df, m3_slim_feats, split_col, n_splits=n_splits, seed=seed)
 
     # M4 (in-fold thermal sub-models + MacCready) and M5 (pilot-level model + in-fold blend).
     n_grp = t_df[split_col].nunique()
@@ -977,15 +1182,21 @@ def run_ablation_cv(
     m4_g = np.full(len(t_df), np.nan, dtype=np.float64)
     m4_fc_k = np.full(len(t_df), np.nan, dtype=np.float64)
     m4_fc_g = np.full(len(t_df), np.nan, dtype=np.float64)
+    m4_slim_k = np.full(len(t_df), np.nan, dtype=np.float64)
+    m4_slim_g = np.full(len(t_df), np.nan, dtype=np.float64)
     m5_k = np.full(len(t_df), np.nan, dtype=np.float64)
     m5_g = np.full(len(t_df), np.nan, dtype=np.float64)
     blend_k = np.full(len(t_df), np.nan, dtype=np.float64)
     blend_g = np.full(len(t_df), np.nan, dtype=np.float64)
+    blend_slim_k = np.full(len(t_df), np.nan, dtype=np.float64)
+    blend_slim_g = np.full(len(t_df), np.nan, dtype=np.float64)
 
     oof_sub_rows: list[pd.DataFrame] = []
+    oof_sub_slim_rows: list[pd.DataFrame] = []
     oof_pilot_rows: list[pd.DataFrame] = []
     blend_weights_g: list[float] = []
     blend_weights_k: list[float] = []
+    blend_weights_slim_g: list[float] = []
 
     has_pilots = len(pilot_df) > 0
     for fold_i, (tr_i, te_i) in enumerate(gkf.split(t_df, groups=t_df[split_col])):
@@ -994,121 +1205,108 @@ def run_ablation_cv(
         tr_groups = set(tr_base[split_col].unique())
         tr_keys = set(tr_base["task_key"])
         te_keys = set(te_base["task_key"])
-
-        # Fit thermal sub-models strictly on training groups (zero leakage to test fold).
-        sub_bundle = ThermalSubBundle(seed=seed + fold_i).fit(sub_data, group_col=split_col, train_groups=tr_groups)
-
-        # Compute sub-model task features for test fold using the outer-train bundle.
         te_lead = lead_panel[lead_panel["task_key"].isin(te_keys)]
         te_pack = pack_panel[pack_panel["task_key"].isin(te_keys)]
+
+        # 1a. Standard thermal sub-models (M4_forecast_compat, M4_thermal_mc)
+        sub_bundle = ThermalSubBundle(seed=seed + fold_i, regularized=False).fit(
+            sub_data, group_col=split_col, train_groups=tr_groups,
+        )
         te_sub = sub_bundle.predict_task_features(te_lead, te_pack, pd.Index(te_base["task_key"]), task_window_h)
         oof_sub_rows.append(te_sub)
-
-        # For training-fold tasks, produce strictly out-of-fold sub-model features via inner 3-fold CV
-        # so the task model does not over-rely on in-sample overfit sub-model predictions.
-        tr_sub_parts = []
-        n_tr_g = tr_base[split_col].nunique()
-        if n_tr_g >= 3 and any(len(v) > 0 for v in sub_data.values()):
-            inner_gkf = GroupKFold(n_splits=min(3, n_tr_g))
-            for itr, ite in inner_gkf.split(tr_base, groups=tr_base[split_col]):
-                itr_groups = set(tr_base.iloc[itr][split_col].unique())
-                ite_keys = set(tr_base.iloc[ite]["task_key"])
-                ib = ThermalSubBundle(seed=seed + 100 + fold_i).fit(sub_data, group_col=split_col, train_groups=itr_groups)
-                tr_sub_parts.append(
-                    ib.predict_task_features(
-                        lead_panel[lead_panel["task_key"].isin(ite_keys)],
-                        pack_panel[pack_panel["task_key"].isin(ite_keys)],
-                        pd.Index(tr_base.iloc[ite]["task_key"]),
-                        task_window_h,
-                    )
-                )
-            tr_sub = pd.concat(tr_sub_parts).reindex(tr_base["task_key"])
-        else:
-            tr_sub = sub_bundle.predict_task_features(
-                lead_panel[lead_panel["task_key"].isin(tr_keys)],
-                pack_panel[pack_panel["task_key"].isin(tr_keys)],
-                pd.Index(tr_base["task_key"]),
-                task_window_h,
-            )
-
+        tr_sub = compute_oof_sub_features(
+            tr_base, sub_data, lead_panel, pack_panel, task_window_h,
+            split_col=split_col, seed=seed + fold_i, regularized=False, fallback_bundle=sub_bundle,
+        )
         tr_m4 = tr_base.merge(tr_sub, left_on="task_key", right_index=True, how="left")
         te_m4 = te_base.merge(te_sub, left_on="task_key", right_index=True, how="left")
 
+        # 1b. Regularized thermal sub-models + compact features (M4_slim)
+        sub_bundle_slim = ThermalSubBundle(seed=seed + 200 + fold_i, regularized=True).fit(
+            sub_data, group_col=split_col, train_groups=tr_groups,
+        )
+        te_sub_slim = sub_bundle_slim.predict_task_features(te_lead, te_pack, pd.Index(te_base["task_key"]), task_window_h)
+        oof_sub_slim_rows.append(te_sub_slim)
+        tr_sub_slim = compute_oof_sub_features(
+            tr_base, sub_data, lead_panel, pack_panel, task_window_h,
+            split_col=split_col, seed=seed + 200 + fold_i, regularized=True, fallback_bundle=sub_bundle_slim,
+        )
+        tr_m4_slim = tr_base.merge(tr_sub_slim, left_on="task_key", right_index=True, how="left")
+        te_m4_slim = te_base.merge(te_sub_slim, left_on="task_key", right_index=True, how="left")
+
         sub_cols_ok = [c for c in THERMAL_SUB_FEATURES if tr_m4[c].notna().any()]
+        slim_sub_ok = [c for c in SLIM_THERMAL_SUB_FEATURES if tr_m4_slim[c].notna().any()]
         f_m4 = m3_full_feats + sub_cols_ok
         f_m4_fc = m3_fc_feats + sub_cols_ok
+        f_m4_slim = m3_slim_feats + slim_sub_ok
 
-        # M4 (ERA5-full) and M4_forecast_compat (no ERA5-Land / sensible heat)
-        for feats_use, arr_k, arr_g in ((f_m4, m4_k, m4_g), (f_m4_fc, m4_fc_k, m4_fc_g)):
-            tr_k = tr_m4.dropna(subset=["winner_kmh"])
+        for df_tr_u, df_te_u, feats_use, arr_k, arr_g in (
+            (tr_m4, te_m4, f_m4, m4_k, m4_g),
+            (tr_m4, te_m4, f_m4_fc, m4_fc_k, m4_fc_g),
+            (tr_m4_slim, te_m4_slim, f_m4_slim, m4_slim_k, m4_slim_g),
+        ):
+            tr_k = df_tr_u.dropna(subset=["winner_kmh"])
             if len(tr_k) >= 10:
                 mk = make_task_regressor(seed=seed + fold_i)
                 mk.fit(tr_k[feats_use], tr_k["winner_kmh"])
-                arr_k[te_i] = mk.predict(te_m4[feats_use])
-            tr_g = tr_m4.dropna(subset=["goal_share"])
+                arr_k[te_i] = mk.predict(df_te_u[feats_use])
+            tr_g = df_tr_u.dropna(subset=["goal_share"])
             if len(tr_g) >= 10:
                 mg = make_task_regressor(seed=seed + fold_i)
                 mg.fit(tr_g[feats_use], tr_g["goal_share"])
-                arr_g[te_i] = np.clip(mg.predict(te_m4[feats_use]), 0.0, 1.0)
+                arr_g[te_i] = np.clip(mg.predict(df_te_u[feats_use]), 0.0, 1.0)
 
-        # M5: Pilot-level model + in-fold meta-blend weight.
+        # M5: Pilot-level model + fast OOF convex blend (reusing PilotModelBundle's inner OOF).
         if has_pilots:
             p_tr = pilot_df[pilot_df["task_key"].isin(tr_keys)]
             p_te = pilot_df[pilot_df["task_key"].isin(te_keys)]
             if len(p_tr) >= 50 and len(p_te):
-                pb = PilotModelBundle(seed=seed + fold_i).fit(p_tr, tr_m4, f_m4, group_col=split_col)
+                pb = PilotModelBundle(seed=seed + fold_i, fit_speed=True).fit(p_tr, tr_m4, f_m4, group_col=split_col)
                 t_agg, p_pred = pb.predict(p_te, te_m4, f_m4)
                 oof_pilot_rows.append(p_pred)
                 m5_g[te_i] = t_agg["pilot_goal_share"].to_numpy(dtype=np.float64)
                 m5_k[te_i] = t_agg["pilot_winner_kmh"].to_numpy(dtype=np.float64)
 
-                # Inner OOF convex blend weight fitted strictly inside tr_m4 (zero test leakage).
-                w_g, w_k = 0.5, 0.75
-                if n_tr_g >= 3:
-                    in_gkf = GroupKFold(n_splits=min(3, n_tr_g))
-                    in_tk = np.full(len(tr_m4), np.nan)
-                    in_tg = np.full(len(tr_m4), np.nan)
-                    in_pk = np.full(len(tr_m4), np.nan)
-                    in_pg = np.full(len(tr_m4), np.nan)
-                    for itr, ite in in_gkf.split(tr_m4, groups=tr_m4[split_col]):
-                        itr_df = tr_m4.iloc[itr]
-                        ite_df = tr_m4.iloc[ite]
-                        ik = itr_df.dropna(subset=["winner_kmh"])
-                        ig = itr_df.dropna(subset=["goal_share"])
-                        if len(ik) >= 10:
-                            m_ik = make_task_regressor(n_estimators=220, seed=seed)
-                            m_ik.fit(ik[f_m4], ik["winner_kmh"])
-                            in_tk[ite] = m_ik.predict(ite_df[f_m4])
-                        if len(ig) >= 10:
-                            m_ig = make_task_regressor(n_estimators=220, seed=seed)
-                            m_ig.fit(ig[f_m4], ig["goal_share"])
-                            in_tg[ite] = np.clip(m_ig.predict(ite_df[f_m4]), 0.0, 1.0)
-                        ip_tr = p_tr[p_tr["task_key"].isin(set(itr_df["task_key"]))]
-                        ip_te = p_tr[p_tr["task_key"].isin(set(ite_df["task_key"]))]
-                        if len(ip_tr) >= 50 and len(ip_te):
-                            ipb = PilotModelBundle(seed=seed).fit(ip_tr, itr_df, f_m4, group_col=split_col)
-                            i_agg, _ = ipb.predict(ip_te, ite_df, f_m4)
-                            in_pg[ite] = i_agg["pilot_goal_share"].to_numpy(dtype=np.float64)
-                            in_pk[ite] = i_agg["pilot_winner_kmh"].to_numpy(dtype=np.float64)
-                    w_g = _fit_convex_weight(tr_m4["goal_share"].to_numpy(float), in_tg, in_pg)
-                    w_k = _fit_convex_weight(tr_m4["winner_kmh"].to_numpy(float), in_tk, in_pk)
+                in_tg, in_tk = _oof_task_goal_and_speed(tr_m4, f_m4, split_col, seed=seed, need_speed=True)
+                in_pg = pb.train_oof_task_goal_.reindex(tr_m4["task_key"]).to_numpy(dtype=np.float64)
+                in_pk = pb.train_oof_task_speed_.reindex(tr_m4["task_key"]).to_numpy(dtype=np.float64)
+                w_g = _fit_convex_weight(tr_m4["goal_share"].to_numpy(float), in_tg, in_pg) if np.isfinite(in_pg).any() else 0.5
+                w_k = _fit_convex_weight(tr_m4["winner_kmh"].to_numpy(float), in_tk, in_pk) if np.isfinite(in_pk).any() else 1.0
                 blend_weights_g.append(w_g)
                 blend_weights_k.append(w_k)
                 blend_g[te_i] = np.where(np.isfinite(m5_g[te_i]), w_g * m4_g[te_i] + (1.0 - w_g) * m5_g[te_i], m4_g[te_i])
                 blend_k[te_i] = np.where(np.isfinite(m5_k[te_i]), w_k * m4_k[te_i] + (1.0 - w_k) * m5_k[te_i], m4_k[te_i])
 
+                # Slim M5 blend (winner speed strictly from M4_slim; goal share convex blend with slim PilotModelBundle).
+                pb_slim = PilotModelBundle(seed=seed + 200 + fold_i, fit_speed=False).fit(
+                    p_tr, tr_m4_slim, f_m4_slim, group_col=split_col,
+                )
+                t_agg_s, _ = pb_slim.predict(p_te, te_m4_slim, f_m4_slim)
+                pg_s = t_agg_s["pilot_goal_share"].to_numpy(dtype=np.float64)
+                in_tg_s, _ = _oof_task_goal_and_speed(tr_m4_slim, f_m4_slim, split_col, seed=seed, need_speed=False)
+                in_pg_s = pb_slim.train_oof_task_goal_.reindex(tr_m4_slim["task_key"]).to_numpy(dtype=np.float64)
+                w_gs = _fit_convex_weight(tr_m4_slim["goal_share"].to_numpy(float), in_tg_s, in_pg_s) if np.isfinite(in_pg_s).any() else 0.5
+                blend_weights_slim_g.append(w_gs)
+                blend_slim_k[te_i] = m4_slim_k[te_i]
+                blend_slim_g[te_i] = np.where(np.isfinite(pg_s), w_gs * m4_slim_g[te_i] + (1.0 - w_gs) * pg_s, m4_slim_g[te_i])
+
     preds["M4_forecast_compat"] = (m4_fc_k, m4_fc_g)
     preds["M4_thermal_mc"] = (m4_k, m4_g)
+    preds["M4_slim"] = (m4_slim_k, m4_slim_g)
     if has_pilots and np.isfinite(m5_g).any():
         preds["M5_pilot_agg"] = (m5_k, m5_g)
         preds["M5_blend"] = (blend_k, blend_g)
+        preds["M5_slim_blend"] = (blend_slim_k, blend_slim_g)
 
     oof_sub_df = pd.concat(oof_sub_rows).reindex(t_df["task_key"]) if oof_sub_rows else pd.DataFrame(index=t_df["task_key"])
+    oof_sub_slim_df = pd.concat(oof_sub_slim_rows).reindex(t_df["task_key"]) if oof_sub_slim_rows else pd.DataFrame(index=t_df["task_key"])
     oof_pilot_df = pd.concat(oof_pilot_rows, ignore_index=True) if oof_pilot_rows else pd.DataFrame()
     meta = {
         "blend_weight_goal_task": round(float(np.median(blend_weights_g)), 3) if blend_weights_g else 1.0,
         "blend_weight_speed_task": round(float(np.median(blend_weights_k)), 3) if blend_weights_k else 1.0,
+        "blend_weight_slim_goal_task": round(float(np.median(blend_weights_slim_g)), 3) if blend_weights_slim_g else 1.0,
         "oof_sub_features": oof_sub_df,
+        "oof_sub_slim_features": oof_sub_slim_df,
     }
     return preds, oof_pilot_df, meta
 
@@ -1234,6 +1432,7 @@ def main() -> None:
     pred_out = t_df[["task_key", "event_key", "site_id", "date", "ss_km", "winner_h", "winner_kmh", "goal_share"]].copy()
     event_pilot_oof = pd.DataFrame()
     event_oof_sub = pd.DataFrame()
+    event_oof_sub_slim = pd.DataFrame()
     event_meta: dict[str, Any] = {}
 
     for split_col, split_label in (("event_key", "new competition"), ("site_id", "new site")):
@@ -1242,24 +1441,33 @@ def main() -> None:
             t_df, v1_feats, wx_diag["lead_panel"], wx_diag["pack_panel"], wx_diag["task_window_h"],
             sub_data, pilot_df, split_col=split_col, n_splits=args.folds, seed=args.seed,
         )
-        split_metrics: dict[str, Any] = {"meta": {k: v for k, v in meta_s.items() if k != "oof_sub_features"}, "stages": {}}
+        split_metrics: dict[str, Any] = {
+            "meta": {k: v for k, v in meta_s.items() if k not in ("oof_sub_features", "oof_sub_slim_features")},
+            "stages": {},
+        }
         if split_col == "event_key":
             event_pilot_oof = pilot_oof
             event_oof_sub = meta_s["oof_sub_features"]
+            event_oof_sub_slim = meta_s["oof_sub_slim_features"]
             event_meta = split_metrics["meta"]
 
         stage_order = list(preds_s.keys())
         v1_err_t = winner_time_err_min(t_df, preds_s["M1_task_v1_5h"][0])
         v1_err_g = goal_share_err_pts(t_df, preds_s["M1_task_v1_5h"][1])
+        v1s_err_t = winner_time_err_min(t_df, preds_s["M1_task_v1_strict"][0])
+        v1s_err_g = goal_share_err_pts(t_df, preds_s["M1_task_v1_strict"][1])
         clusters = t_df[split_col].astype(str).to_numpy()
 
-        for idx_s, sname in enumerate(stage_order):
+        for sname in stage_order:
             pk, pg = preds_s[sname]
             sc = score_predictions(t_df, pk, pg)
             split_metrics["stages"][sname] = sc
             ablation_rows.append({"split": split_label, "stage": sname, **sc})
             tag = "ev" if split_col == "event_key" else "site"
-            if sname in ("M1_task_v1_5h", "M2_hourly_1h", "M4_forecast_compat", "M4_thermal_mc", "M5_pilot_agg", "M5_blend"):
+            if sname in (
+                "M1_task_v1_5h", "M1_task_v1_strict", "M2_hourly_1h", "M3_slim_no_sub",
+                "M4_forecast_compat", "M4_thermal_mc", "M4_slim", "M5_pilot_agg", "M5_blend", "M5_slim_blend",
+            ):
                 pred_out[f"{sname}_kmh_{tag}"] = pk
                 pred_out[f"{sname}_goal_{tag}"] = pg
 
@@ -1271,7 +1479,6 @@ def main() -> None:
                 f"(<=10pts {sc.get('within_10_pts', 0.0):5.1%})"
             )
 
-            # Paired bootstrap vs M1_task_v1_5h and vs previous stage.
             err_t = winner_time_err_min(t_df, pk)
             err_g = goal_share_err_pts(t_df, pg)
             if sname != "M1_task_v1_5h":
@@ -1285,8 +1492,19 @@ def main() -> None:
                     "goal_diff_pts": bg.get("mean_diff"), "goal_ci95": bg.get("ci95"),
                     "goal_significant": bg.get("significant"),
                 })
-            if idx_s >= 2:
-                prev_name = stage_order[idx_s - 1]
+            if sname != "M1_task_v1_strict":
+                bts = paired_bootstrap_diff(clusters, err_t, v1s_err_t, n_iter=BOOTSTRAP_ITERS)
+                bgs = paired_bootstrap_diff(clusters, err_g, v1s_err_g, n_iter=BOOTSTRAP_ITERS)
+                boot_rows.append({
+                    "split": split_label, "comparison": "vs_task_v1_strict", "a": sname, "b": "M1_task_v1_strict",
+                    "tasks": bts.get("tasks", 0), "clusters": bts.get("clusters", 0),
+                    "time_diff_min": bts.get("mean_diff"), "time_ci95": bts.get("ci95"),
+                    "time_significant": bts.get("significant"),
+                    "goal_diff_pts": bgs.get("mean_diff"), "goal_ci95": bgs.get("ci95"),
+                    "goal_significant": bgs.get("significant"),
+                })
+            prev_name = STEP_GAIN_PREV.get(sname)
+            if prev_name and prev_name in preds_s:
                 pt = paired_bootstrap_diff(clusters, err_t, winner_time_err_min(t_df, preds_s[prev_name][0]), n_iter=BOOTSTRAP_ITERS)
                 pg_b = paired_bootstrap_diff(clusters, err_g, goal_share_err_pts(t_df, preds_s[prev_name][1]), n_iter=BOOTSTRAP_ITERS)
                 boot_rows.append({
@@ -1312,10 +1530,12 @@ def main() -> None:
             log(f"\nAuxiliary P(stopped): {st_res['stopped_count']}/{st_res['tasks']} stopped "
                 f"({st_res['stopped_rate']:.1%}), AUC {st_res.get('auc')}, Brier {st_res.get('brier')}")
 
-    # 8. Fit final full-data models and export artifacts for Phase 2 API/forecast use.
+    # 8. Fit final full-data models (both full and slim) and export artifacts for Phase 2 API/forecast use.
     log("\nFitting final full-data Task v2 models...")
-    full_sub = ThermalSubBundle(seed=args.seed).fit(sub_data)
+    full_sub = ThermalSubBundle(seed=args.seed, regularized=False).fit(sub_data)
+    slim_sub = ThermalSubBundle(seed=args.seed + 200, regularized=True).fit(sub_data)
     t_full = t_df.merge(event_oof_sub, left_on="task_key", right_index=True, how="left") if len(event_oof_sub) else t_df.copy()
+    t_slim = t_df.merge(event_oof_sub_slim, left_on="task_key", right_index=True, how="left") if len(event_oof_sub_slim) else t_df.copy()
 
     base_strict = [f for f in STRICT_BASE_FEATURES if f in t_full and t_full[f].notna().any()]
     fc_task_feats = base_strict + [
@@ -1325,6 +1545,10 @@ def main() -> None:
     full_task_feats = base_strict + [
         f for f in RW.HOURLY_CORE_FEATURES + RW.TERRAIN_ROUTE_FEATURES + RW.ERA5_LAND_FEATURES + THERMAL_SUB_FEATURES
         if f in t_full and t_full[f].notna().any()
+    ]
+    slim_task_feats = base_strict + [
+        f for f in RW.SLIM_HOURLY_FEATURES + RW.SLIM_TERRAIN_FEATURES + SLIM_THERMAL_SUB_FEATURES
+        if f in t_slim and t_slim[f].notna().any()
     ]
 
     imp_frames = []
@@ -1338,11 +1562,19 @@ def main() -> None:
     _save_model_if_lgb(mg_full, models_dir / "goal_share.txt")
     imp_frames.append(_feature_importance(mg_full, full_task_feats, "goal_share"))
 
-    # Forecast-ready models (strictly Open-Meteo compatible features).
+    # Forecast-ready models (strictly Open-Meteo compatible features) + slim forecast-robust models.
     mk_fc = make_task_regressor(seed=args.seed).fit(tr_k[fc_task_feats], tr_k["winner_kmh"])
     _save_model_if_lgb(mk_fc, models_dir / "winner_kmh_forecast.txt")
     mg_fc = make_task_regressor(seed=args.seed).fit(tr_g[fc_task_feats], tr_g["goal_share"])
     _save_model_if_lgb(mg_fc, models_dir / "goal_share_forecast.txt")
+
+    tr_ks = t_slim.dropna(subset=["winner_kmh"])
+    tr_gs = t_slim.dropna(subset=["goal_share"])
+    mk_slim = make_task_regressor(seed=args.seed).fit(tr_ks[slim_task_feats], tr_ks["winner_kmh"])
+    _save_model_if_lgb(mk_slim, models_dir / "winner_kmh_slim.txt")
+    imp_frames.append(_feature_importance(mk_slim, slim_task_feats, "winner_kmh_slim"))
+    mg_slim = make_task_regressor(seed=args.seed).fit(tr_gs[slim_task_feats], tr_gs["goal_share"])
+    _save_model_if_lgb(mg_slim, models_dir / "goal_share_slim.txt")
 
     if full_sub.core60_model is not None:
         _save_model_if_lgb(full_sub.core60_model, models_dir / "sub_core60.txt")
@@ -1353,7 +1585,14 @@ def main() -> None:
     if full_sub.climb_model is not None:
         _save_model_if_lgb(full_sub.climb_model, models_dir / "sub_climb_prob.txt")
 
-    full_pilot = PilotModelBundle(seed=args.seed).fit(pilot_df, t_full, full_task_feats, group_col="event_key") if len(pilot_df) >= 50 else None
+    if slim_sub.core60_model is not None:
+        _save_model_if_lgb(slim_sub.core60_model, models_dir / "sub_core60_slim.txt")
+    if slim_sub.ceiling_model is not None:
+        _save_model_if_lgb(slim_sub.ceiling_model, models_dir / "sub_ceiling_slim.txt")
+    if slim_sub.climb_model is not None:
+        _save_model_if_lgb(slim_sub.climb_model, models_dir / "sub_climb_prob_slim.txt")
+
+    full_pilot = PilotModelBundle(seed=args.seed, fit_speed=True).fit(pilot_df, t_full, full_task_feats, group_col="event_key") if len(pilot_df) >= 50 else None
     if full_pilot is not None:
         if full_pilot.goal_model is not None:
             _save_model_if_lgb(full_pilot.goal_model, models_dir / "pilot_goal.txt")
@@ -1361,6 +1600,10 @@ def main() -> None:
         if full_pilot.speed_model is not None:
             _save_model_if_lgb(full_pilot.speed_model, models_dir / "pilot_speed.txt")
             imp_frames.append(_feature_importance(full_pilot.speed_model, full_pilot.feat_cols, "pilot_speed"))
+
+    slim_pilot = PilotModelBundle(seed=args.seed + 200, fit_speed=False).fit(pilot_df, t_slim, slim_task_feats, group_col="event_key") if len(pilot_df) >= 50 else None
+    if slim_pilot is not None and slim_pilot.goal_model is not None:
+        _save_model_if_lgb(slim_pilot.goal_model, models_dir / "pilot_goal_slim.txt")
 
     if stopped_clf is not None:
         _save_model_if_lgb(stopped_clf, models_dir / "stopped.txt")
@@ -1378,10 +1621,10 @@ def main() -> None:
         imp_all = pd.concat(imp_frames, ignore_index=True)
         imp_all.to_csv(out / "importance.csv", index=False)
         log("\nTop features by target:")
-        for tgt in ("winner_kmh", "goal_share", "pilot_goal"):
+        for tgt in ("winner_kmh", "winner_kmh_slim", "goal_share", "pilot_goal"):
             sub_i = imp_all[imp_all["target"] == tgt].head(10)
             if len(sub_i):
-                log(f"  {tgt:12s}: " + ", ".join(f"{r.feature} {r.share:.0%}" for r in sub_i.itertuples()))
+                log(f"  {tgt:15s}: " + ", ".join(f"{r.feature} {r.share:.0%}" for r in sub_i.itertuples()))
 
     all_metrics["paired_bootstrap"] = boot_rows
     all_metrics["runtime_s"] = round(time.time() - t0, 1)
@@ -1389,7 +1632,11 @@ def main() -> None:
     (models_dir / "meta.json").write_text(json.dumps({
         "full_task_features": full_task_feats,
         "forecast_task_features": fc_task_feats,
+        "slim_task_features": slim_task_feats,
         "pilot_features": full_pilot.feat_cols if full_pilot is not None else [],
+        "pilot_goal_calibration": full_pilot.calibration_knots() if full_pilot is not None else None,
+        "slim_pilot_features": slim_pilot.feat_cols if slim_pilot is not None else [],
+        "slim_pilot_goal_calibration": slim_pilot.calibration_knots() if slim_pilot is not None else None,
         "sub_core60_features": full_sub.core60_feats,
         "sub_ceiling_features": full_sub.ceiling_feats,
         "sub_climb_features": full_sub.climb_feats,

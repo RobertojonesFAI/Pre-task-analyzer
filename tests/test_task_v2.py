@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from pta import grid, route_weather as RW, terrain  # noqa: E402
 import era5_arco  # noqa: E402
 import forecast_multivar_eval as FME  # noqa: E402
+import forecast_wind_weights as FWW  # noqa: E402
 import task_model_v2 as TM2  # noqa: E402
 
 
@@ -550,12 +551,19 @@ def test_end_to_end_task_v2_and_forecast_v2(tmp_path: Path):
     metrics = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
     assert metrics["levels_native_1h_share"] == 1.0
     stages = metrics["splits"]["new competition"]["stages"]
-    for st in ("M0_baseline", "M1_task_v1_5h", "M2_hourly_1h", "M3_forecast_compat", "M3_terrain_land",
-               "M4_thermal_mc", "M5_pilot_agg", "M5_blend"):
+    for st in (
+        "M0_baseline", "M0_baseline_strict", "M1_task_v1_5h", "M1_task_v1_strict",
+        "M2_hourly_1h", "M3_forecast_compat", "M3_terrain_land", "M3_slim_no_sub",
+        "M4_thermal_mc", "M4_slim", "M5_pilot_agg", "M5_blend", "M5_slim_blend",
+    ):
         assert st in stages, f"Missing ablation stage {st}"
         assert np.isfinite(stages[st]["winner_time_mae_min"])
         assert np.isfinite(stages[st]["goal_share_mae_pts"])
     assert "stopped" in metrics and not metrics["stopped"].get("skipped")
+
+    meta = json.loads((out / "models" / "meta.json").read_text(encoding="utf-8"))
+    assert "slim_task_features" in meta and len(meta["slim_task_features"]) < len(meta["forecast_task_features"])
+    assert "pilot_goal_calibration" in meta
 
     # 2. Run forecast_multivar_eval.py --task-v2-only end-to-end
     res2 = subprocess.run(
@@ -568,10 +576,204 @@ def test_end_to_end_task_v2_and_forecast_v2(tmp_path: Path):
     assert res2.returncode == 0, f"forecast_multivar_eval --task-v2-only failed:\nSTDOUT:\n{res2.stdout}\nSTDERR:\n{res2.stderr}"
 
     fc_v2 = db / "models" / "forecast_multivar_eval" / "task_v2"
-    for fname in ("task_v2_e2e_scores.csv", "task_v2_paired_bootstrap.csv",
-                  "task_v2_blend_cv.json", "hourly_forecast_calibration.json"):
+    for fname in (
+        "task_v2_e2e_scores.csv", "arch_e2e_scores.csv", "task_v2_paired_bootstrap.csv",
+        "v2_vs_v1_paired_bootstrap.csv", "v2_vs_v1_summary.json",
+        "task_v2_blend_cv.json", "hourly_forecast_calibration.json",
+    ):
         assert (fc_v2 / fname).exists(), f"Missing forecast v2 output {fname}"
 
     cal = json.loads((fc_v2 / "hourly_forecast_calibration.json").read_text(encoding="utf-8"))
     assert set(cal["models"].keys()) == {"ecmwf_ifs", "gfs"}
     assert "hourly_quantile_maps" in cal["models"]["ecmwf_ifs"]
+    assert cal["models"]["ecmwf_ifs"]["seg_wind_cov"] == 1.0
+
+    sh = json.loads((fc_v2 / "v2_vs_v1_summary.json").read_text(encoding="utf-8"))
+    assert set(sh["equal_mean_blend_by_arch"].keys()) == {
+        "v1_strict", "hybrid_v1_pilot", "v2_slim_no_sub", "v2_slim", "v2_full",
+    }
+    pb_df = pd.read_csv(fc_v2 / "v2_vs_v1_paired_bootstrap.csv")
+    assert set(pb_df["scope"].unique()) >= {"equal_mean_blend", "ecmwf_ifs", "era5_2022plus"}
+
+
+def test_idempotent_hour_level_wind_backfill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Hour-level wind backfill must:
+      1. Fetch missing hours on a chip-day even if `<model>_fetched.json` already marked that date done;
+      2. Leave `<model>_fetched.json` untouched;
+      3. Record upstream-null hours in `<model>_empty_hours.json` so a second run issues 0 HTTP calls."""
+    cache_dir = tmp_path / "hist_forecast"
+    cache_dir.mkdir(parents=True)
+    cid = int(grid.chip_id(np.array([45.0]), np.array([6.0]))[0])
+
+    # Simulate notebook 14 state: only 12:00 UTC saved in parquet, but whole day marked in _fetched.json.
+    t_have = pd.Timestamp("2024-07-01 12:00:00")
+    existing = pd.DataFrame([{
+        "chip_id": cid, "hour": t_have,
+        "u10": 1.0, "v10": 2.0, "u100": 2.0, "v100": 3.0,
+        **{f"{k}_{p}": 4.0 for p in FWW.LEVELS for k in ("u", "v", "z")},
+    }])
+    existing.to_parquet(cache_dir / "gfs.parquet", index=False)
+    orig_fetched = [f"{cid}|2024-07-01|2024-07-01"]
+    (cache_dir / "gfs_fetched.json").write_text(json.dumps(orig_fetched), encoding="utf-8")
+
+    # Request 12:00 (already cached), 13:00 (available upstream), and 14:00 (null upstream).
+    targets = pd.DataFrame([
+        {"site_id": "s1", "chip_id": cid, "hour": pd.Timestamp("2024-07-01 12:00:00"), "date": "2024-07-01"},
+        {"site_id": "s1", "chip_id": cid, "hour": pd.Timestamp("2024-07-01 13:00:00"), "date": "2024-07-01"},
+        {"site_id": "s1", "chip_id": cid, "hour": pd.Timestamp("2024-07-01 14:00:00"), "date": "2024-07-01"},
+    ])
+
+    calls: list[dict] = []
+
+    def _fake_http(params, base_url=FWW.HIST_FORECAST_URL, timeout=35):
+        calls.append(dict(params))
+        times = ["2024-07-01T12:00", "2024-07-01T13:00", "2024-07-01T14:00"]
+        # 13:00 has finite wind; 14:00 is all None (upstream null).
+        vals_spd = [5.0, 6.0, None]
+        vals_dir = [180.0, 180.0, None]
+        vals_z = [1500.0, 1500.0, None]
+        hourly = {"time": times, "wind_speed_10m": vals_spd, "wind_direction_10m": vals_dir,
+                  "wind_speed_100m": vals_spd, "wind_direction_100m": vals_dir}
+        for p in FWW.LEVELS:
+            hourly[f"wind_speed_{p}hPa"] = vals_spd
+            hourly[f"wind_direction_{p}hPa"] = vals_dir
+            hourly[f"geopotential_height_{p}hPa"] = vals_z
+        return {"hourly": hourly}
+
+    monkeypatch.setattr(FWW, "_http_get_json", _fake_http)
+
+    out1 = FWW.download_missing_wind_hours(targets, FWW.MODEL_BY_ID["gfs"], cache_dir, pause=0.0)
+    assert len(calls) == 1
+    assert set(pd.to_datetime(out1["hour"])) == {pd.Timestamp("2024-07-01 12:00:00"), pd.Timestamp("2024-07-01 13:00:00")}
+    # Notebook 14's _fetched.json must remain untouched.
+    assert json.loads((cache_dir / "gfs_fetched.json").read_text(encoding="utf-8")) == orig_fetched
+    # 14:00 null must be recorded in _empty_hours.json.
+    empty_h = set(json.loads((cache_dir / "gfs_empty_hours.json").read_text(encoding="utf-8")))
+    assert f"{cid}|2024-07-01T14" in empty_h
+
+    # Second run must be 100% idempotent (0 HTTP calls).
+    out2 = FWW.download_missing_wind_hours(targets, FWW.MODEL_BY_ID["gfs"], cache_dir, pause=0.0)
+    assert len(calls) == 1
+    assert len(out2) == 2
+
+
+def test_maccready_routeless_partial_and_zero_wind():
+    """Verify:
+      1. Route-less fallback tasks (`has_route=False`, `leg_bearing_rad=NaN`) preserve finite still-air MacCready values;
+      2. Out-and-return tasks with missing return-leg wind impute vector (u, v) BEFORE projection (no sign flip);
+      3. Routed tasks with 0% wind return NaN across all 4 MacCready columns (never `unflyable_share = 1.0`)."""
+    # Case 1: has_route == False fallback
+    tasks_fb = pd.DataFrame([{
+        "task_key": "t_fb", "event_key": "e1", "site_id": "s1",
+        "date": pd.Timestamp("2024-07-01"), "lat": 45.0, "lon": 6.0,
+        "utc_offset_h": 2.0, "start_time": "13:00:00", "deadline": "16:00:00", "ss_km": 60.0,
+    }])
+    cid = int(grid.chip_id(np.array([45.0]), np.array([6.0]))[0])
+    cell = int(grid.cell_id(np.array([45.0]), np.array([6.0]))[0])
+    seg_fb = pd.DataFrame([{
+        "task_key": "t_fb", "seg_idx": 0, "leg_idx": 0, "n_legs": 0,
+        "lat": 45.0, "lon": 6.0, "chip_id": cid, "cell_id": cell,
+        "seg_km": 60.0, "cum_km": 30.0, "frac_route": 0.5, "leg_bearing_rad": np.nan, "has_route": False,
+    }])
+    hrs = pd.date_range("2024-07-01 11:00", "2024-07-01 15:00", freq="h")
+    single_fb = pd.DataFrame([{
+        "chip_id": cid, "time": h, "blh_m": 1800.0, "cloud_base_m": 2200.0, "sunshine_wm2": 700.0,
+        "cloud_total": 0.2, "t2m_c": 24.0, "dewpoint_c": 10.0, "u10": 1.0, "v10": 2.0, "u100": 2.0, "v100": 4.0,
+    } for h in hrs])
+    tbls_fb = {"single": single_fb, "levels": None, "extra": None,
+               "static": pd.DataFrame({"chip_id": [cid], "ground_m": [400.0]}),
+               "elev": pd.DataFrame({"chip_id": [cid], "route_elev": [400.0]}), "cells": None, "land": None}
+    wx_fb, _ = RW.extract_hourly_route_features(tasks_fb, seg_fb, tbls_fb, include_terrain=False, include_land=False)
+    assert np.isfinite(wx_fb.loc["t_fb", "mc_rad_speed_lead_kmh"])
+    assert np.isfinite(wx_fb.loc["t_fb", "mc_rad_margin_lead_h"])
+
+    # Case 2: Out-and-return where return-leg hour has NaN wind -> vector imputation keeps return leg as headwind.
+    seg_oar = RW.sample_route_segments([45.0, 45.35, 45.0], [6.0, 6.0, 6.0], step_km=5.0)
+    seg_oar.insert(0, "task_key", "t_oar")
+    seg_oar["has_route"] = True
+    tasks_oar = pd.DataFrame([{
+        "task_key": "t_oar", "event_key": "e1", "site_id": "s1",
+        "date": pd.Timestamp("2024-07-01"), "lat": 45.0, "lon": 6.0,
+        "utc_offset_h": 2.0, "start_time": "14:00:00", "deadline": "18:00:00", "ss_km": 78.0,
+    }])
+    chips_oar = sorted(seg_oar["chip_id"].unique())
+    rows_oar = []
+    for c_i in chips_oar:
+        for h in pd.date_range("2024-07-01 12:00", "2024-07-01 16:00", freq="h"):
+            # Wind (+8 m/s North) present only at 12:00-13:00 UTC; 14:00-16:00 UTC missing (NaN).
+            has_w = h.hour <= 13
+            rows_oar.append({
+                "chip_id": c_i, "time": h, "blh_m": 1800.0, "cloud_base_m": 2200.0, "sunshine_wm2": 700.0,
+                "cloud_total": 0.2, "t2m_c": 24.0, "dewpoint_c": 10.0,
+                "u10": 0.0 if has_w else np.nan, "v10": 5.0 if has_w else np.nan,
+                "u100": 0.0 if has_w else np.nan, "v100": 8.0 if has_w else np.nan,
+            })
+    tbls_oar = {"single": pd.DataFrame(rows_oar), "levels": None, "extra": None,
+                "static": pd.DataFrame({"chip_id": chips_oar, "ground_m": 400.0}),
+                "elev": pd.DataFrame({"chip_id": chips_oar, "route_elev": 400.0}), "cells": None, "land": None}
+    wx_oar, diag_oar = RW.extract_hourly_route_features(tasks_oar, seg_oar, tbls_oar, include_terrain=False, include_land=False)
+    assert 0.2 < diag_oar["seg_wind_cov"] < 0.9
+    # Return leg heads South against imputed North (+8 m/s) wind -> last leg tailwind MUST be negative (~ -8 m/s)!
+    assert wx_oar.loc["t_oar", "tail_lead_last_leg"] < -7.0
+
+    # Case 3: Routed task with 0% wind -> all 4 MacCready columns (including unflyable_share) must be NaN.
+    tbls_oar["single"][["u10", "v10", "u100", "v100"]] = np.nan
+    wx_zero, diag_zero = RW.extract_hourly_route_features(tasks_oar, seg_oar, tbls_oar, include_terrain=False, include_land=False)
+    assert diag_zero["seg_wind_cov"] == 0.0
+    assert np.isnan(wx_zero.loc["t_oar", "mc_rad_speed_lead_kmh"])
+    assert np.isnan(wx_zero.loc["t_oar", "mc_rad_unflyable_share"])
+
+
+def test_pilot_feature_isolation_no_smuggling(tmp_path: Path):
+    """`PilotModelBundle` trained with `v1_strict` features must ignore any `v2` columns sitting on `task_df`."""
+    db = tmp_path / "db_iso"
+    _build_synthetic_db(db)
+    t_df = TM2.build_base_task_table(db)
+    pilot_df = TM2.build_pilot_table(db, t_df)
+
+    # Pollute `t_df` with strong synthetic v2 columns correlated with outcome.
+    t_df["mc_sub_margin_ccc_h"] = t_df["goal_share"] * 5.0
+    t_df["tail_lead_min_leg"] = t_df["goal_share"] * 10.0
+    t_df["v1_tailwind_100"] = 1.5
+
+    v1_feats = [f for f in TM2.STRICT_BASE_FEATURES if f in t_df and t_df[f].notna().any()] + ["v1_tailwind_100"]
+    pb = TM2.PilotModelBundle(seed=7, fit_speed=False).fit(pilot_df, t_df, v1_feats, group_col="event_key")
+    assert "mc_sub_margin_ccc_h" not in pb.feat_cols
+    assert "tail_lead_min_leg" not in pb.feat_cols
+    assert "pilot_mc_margin_h" not in pb.feat_cols
+
+    agg_a, _ = pb.predict(pilot_df, t_df, v1_feats)
+    t_pert = t_df.copy()
+    t_pert["mc_sub_margin_ccc_h"] = -999.0
+    t_pert["tail_lead_min_leg"] = -999.0
+    agg_b, _ = pb.predict(pilot_df, t_pert, v1_feats)
+    np.testing.assert_allclose(agg_a["pilot_goal_share"].to_numpy(), agg_b["pilot_goal_share"].to_numpy())
+
+
+def test_hourly_qm_blh_is_native_stratification_and_live_mode():
+    """Stratified `blh_is_native` QM must correct distinct parcel vs native BLH biases and work
+    even when test/live inference has 100% `blh_is_native == True`."""
+    rng = np.random.default_rng(19)
+    n = 240
+    times = pd.date_range("2024-05-01 00:00", periods=n, freq="h")
+    chips = np.full(n, 77, dtype=np.int64)
+    era_blh = rng.uniform(700.0, 2400.0, n)
+    is_nat = np.arange(n) >= (n // 2)
+    # Parcel half has +500 m bias; native half has -150 m bias.
+    fc_blh = np.where(is_nat, era_blh - 150.0, era_blh + 500.0)
+
+    era_tbls = {"single": pd.DataFrame({"chip_id": chips, "time": times, "blh_m": era_blh}), "levels": None, "extra": None}
+    fc_tbls = {"single": pd.DataFrame({"chip_id": chips, "time": times, "blh_m": fc_blh, "blh_is_native": is_nat}), "levels": None, "extra": None}
+    keys = pd.DataFrame({"chip_id": chips, "time": times})
+
+    qmaps = RW.fit_hourly_qmaps(fc_tbls, era_tbls, keys, min_pairs=40)
+    assert "single.blh_m.native" in qmaps and "single.blh_m.parcel" in qmaps
+
+    mapped_mix = RW.apply_hourly_qmaps(fc_tbls, qmaps, include_wind=False)
+    assert abs(float(np.mean(mapped_mix["single"]["blh_m"].to_numpy()[is_nat] - era_blh[is_nat]))) < 25.0
+    assert abs(float(np.mean(mapped_mix["single"]["blh_m"].to_numpy()[~is_nat] - era_blh[~is_nat]))) < 25.0
+
+    # Live inference case: 100% native rows (`False` absent).
+    fc_live = {"single": fc_tbls["single"].loc[is_nat].reset_index(drop=True), "levels": None, "extra": None}
+    mapped_live = RW.apply_hourly_qmaps(fc_live, qmaps, include_wind=False)
+    assert abs(float(np.mean(mapped_live["single"]["blh_m"].to_numpy() - era_blh[is_nat]))) < 25.0

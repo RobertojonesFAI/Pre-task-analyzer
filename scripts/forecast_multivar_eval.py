@@ -316,22 +316,32 @@ def build_thermo_targets(
             d = d[d["hour"].dt.year >= from_year]
             frames.append(d)
 
-    # Also include every route chip-hour for 2022+ tasks so Pillar 4 (end-to-end task_v1) has full coverage.
+    # Include every route chip-hour for 2022+ tasks across BOTH v1 (`TM.routes`, plus 3h-rounded
+    # upper-air hours) and v2 (`RW.routes_segments` 5 km midpoints) so both benchmarks share 100% cache coverage.
     if (db / "tasks.parquet").exists() and (db / "results.parquet").exists():
         t = TB.tasks_table(db)
         t = t[t["date"].dt.year >= from_year].copy()
         if len(t):
             rt = TM.routes(db, t)
+            seg_v2 = RW.routes_segments(db, t)
+            v2_chips_by_task = {
+                str(tk): grp["chip_id"].unique().astype(int)
+                for tk, grp in seg_v2.groupby("task_key", sort=False)
+            } if len(seg_v2) else {}
             sc = pd.read_parquet(db / "site_chips.parquet", columns=["site_id", "chip_id", "in_area"])
             area = {s_: g.loc[g["in_area"].fillna(False).astype(bool), "chip_id"].to_numpy() for s_, g in sc.groupby("site_id")}
             start, end = TM.windows(t)
             t_rows = []
             for i, r in enumerate(t.itertuples(index=False)):
-                chips = rt[r.task_key][0] if r.task_key in rt else area.get(r.site_id, np.array([], int))
+                c_v1 = rt[r.task_key][0] if r.task_key in rt else area.get(r.site_id, np.array([], int))
+                c_v2 = v2_chips_by_task.get(str(r.task_key), np.array([], int))
+                chips = np.unique(np.concatenate([np.asarray(c_v1, int), np.asarray(c_v2, int)]))
                 if not len(chips):
                     continue
                 hrs = pd.date_range(pd.Timestamp(start.iloc[i]).floor("h"), pd.Timestamp(end.iloc[i]).floor("h"), freq="h")
-                for h in hrs:
+                hrs_3h = {h.round("3h") for h in hrs}
+                all_hrs = sorted(set(hrs) | hrs_3h)
+                for h in all_hrs:
                     for c in chips:
                         t_rows.append((r.site_id, int(c), h))
             if t_rows:
@@ -1225,6 +1235,7 @@ def _assemble_task_tables(
         "chip_id": d["chip_id"].to_numpy(np.int64),
         "time": d["hour"],
         "blh_m": blh_m,
+        "blh_is_native": np.isfinite(blh_nat),
         "cloud_base_m": cloud_base_m,
         "cape": d["cape"].to_numpy(float),
         "cin": d["cin"].to_numpy(float),
@@ -1800,9 +1811,10 @@ def backfill_route_wind_caches(
     api_url: str = FWW.HIST_FORECAST_URL,
     timeout: float | None = None,
     batch_chips: int = BATCH_CHIPS,
+    workers: int = 1,
     max_sites: int | None = None,
 ) -> None:
-    """Fill any 2022+ task route chip-hours missing from DB/weather/hist_forecast/<model>.parquet."""
+    """Idempotently fill any 2022+ task route `(chip_id, hour)` missing from `DB/weather/hist_forecast/<model>.parquet`."""
     targets = build_thermo_targets(db, from_year=from_year, max_sites=max_sites)
     if not len(targets):
         print("Route wind backfill: 0 targets found.", flush=True)
@@ -1814,19 +1826,164 @@ def backfill_route_wind_caches(
         w_spec = FWW.MODEL_BY_ID.get(mid)
         if w_spec is None:
             continue
-        sub = targets
-        if spec.get("min_date"):
-            sub = targets[targets["date"] >= spec["min_date"]]
-        if not len(sub):
-            continue
         try:
-            FWW.download_model_history(
-                sub, w_spec, wind_dir, pause=pause,
+            FWW.download_missing_wind_hours(
+                targets, w_spec, wind_dir, pause=pause,
                 api_url=api_url, timeout=timeout, batch_chips=batch_chips,
+                workers=workers, min_date=spec.get("min_date"),
             )
         except FWW.QuotaExceeded as exc:
             print(f"\n[PAUSED route wind backfill] {exc}", flush=True)
             break
+
+
+SUB_SCALAR_QM_COLS = [
+    "pred_core60_lead_mean", "pred_core60_lead_min", "pred_core60_pack_mean", "pred_core60_pack_min",
+    "pred_usable_lead_mean", "pred_usable_lead_min", "pred_usable_lead_p10", "pred_usable_pack_min",
+    "pred_p_climb_low_mean", "pred_p_climb_low_min_leg",
+    "pred_p_climb_cruise_mean", "pred_p_climb_cruise_min_leg",
+]
+TERRAIN_WX_QM_COLS = [
+    "cell_usable_min_lead", "cell_usable_p10_lead", "cell_usable_min_pack",
+]
+
+
+def _v1_features_1h_aware(
+    need_df: pd.DataFrame,
+    tbls: dict[str, pd.DataFrame | None],
+    legs: dict[str, Any],
+) -> pd.DataFrame:
+    """Extract `task_model.features_from` while filling any 3h-rounded boundary timestamps from
+    adjacent (±1 h) 1-hourly `levels` rows so `v1_strict` never loses 850/700 hPa at window edges."""
+    if not len(need_df):
+        return pd.DataFrame(columns=TM.WEATHER + ["has_route"])
+    lv = tbls.get("levels")
+    if lv is None or not len(lv):
+        return TM.features_from(need_df, tbls, legs)
+
+    lv_c = lv.copy()
+    tcol = "time3" if "time3" in lv_c.columns else "time"
+    lv_c["time"] = pd.to_datetime(lv_c[tcol]).astype("datetime64[ns]")
+    if tcol != "time":
+        lv_c = lv_c.drop(columns=[tcol])
+    lv_c = lv_c.drop_duplicates(["chip_id", "time"], keep="last")
+
+    req3 = pd.DataFrame({
+        "chip_id": need_df["chip_id"].to_numpy(np.int64),
+        "time": pd.to_datetime(need_df["time"]).dt.round("3h").astype("datetime64[ns]"),
+    }).drop_duplicates()
+
+    aligned, _ = RW.align_levels_hourly(req3, lv_c, max_gap_h=3.5)
+    val_cols = [c for c in aligned.columns if c not in ("chip_id", "time")]
+    if val_cols:
+        probe = "u_700" if "u_700" in val_cols else val_cols[0]
+        miss = aligned[probe].isna()
+        if miss.any():
+            for shift_h in (1, -1):
+                if not miss.any():
+                    break
+                cand = aligned.loc[miss, ["chip_id", "time"]].copy()
+                cand["lookup_t"] = cand["time"] + pd.Timedelta(hours=shift_h)
+                hit = cand.merge(lv_c, left_on=["chip_id", "lookup_t"], right_on=["chip_id", "time"], how="inner")
+                if len(hit):
+                    hit = hit.set_index(["chip_id", "time_x"])
+                    idx_a = aligned.set_index(["chip_id", "time"])
+                    for vc in val_cols:
+                        if vc in hit:
+                            idx_a.loc[hit.index, vc] = idx_a.loc[hit.index, vc].fillna(hit[vc])
+                    aligned = idx_a.reset_index()
+                    miss = aligned[probe].isna()
+
+    tbls_v1 = dict(tbls)
+    tbls_v1["levels"] = aligned.rename(columns={"time": "time3"})
+    return TM.features_from(need_df, tbls_v1, legs)
+
+
+def _sub_features_with_qm(
+    sub_bundle: TM2.ThermalSubBundle,
+    fc_tr_lead: pd.DataFrame,
+    fc_tr_pack: pd.DataFrame,
+    fc_te_lead: pd.DataFrame,
+    fc_te_pack: pd.DataFrame,
+    tr_matched: list[str],
+    te_keys: list[str],
+    fc_win_map: dict[str, float],
+    era_tr_sub: pd.DataFrame,
+) -> pd.DataFrame:
+    """Predict sub-model task features on `te_keys`, quantile-mapping scalar thermal predictions to
+    training-fold ERA5 (`tr_matched`) and recomputing MacCready summaries cleanly."""
+    te_raw = sub_bundle.predict_task_features(fc_te_lead, fc_te_pack, pd.Index(te_keys), fc_win_map)
+    if len(tr_matched) < 25 or not len(fc_tr_lead) or not len(fc_te_lead):
+        return te_raw
+
+    tr_fc_sub = sub_bundle.predict_task_features(fc_tr_lead, fc_tr_pack, pd.Index(tr_matched), fc_win_map)
+    ref_sub = era_tr_sub.reindex(tr_matched)
+
+    out = te_raw.copy()
+    qmaps_s: dict[str, dict[str, Any]] = {}
+    for col in SUB_SCALAR_QM_COLS:
+        if col in tr_fc_sub and col in ref_sub and col in out:
+            qm = fit_quantile_map(tr_fc_sub[col].to_numpy(float), ref_sub[col].to_numpy(float), min_pairs=25)
+            if qm is not None:
+                qmaps_s[col] = qm
+                mapped = apply_quantile_map(out[col].to_numpy(float), qm)
+                if col.startswith("pred_core60_"):
+                    mapped = np.where(np.isfinite(mapped), np.clip(mapped, 0.25, 7.0), np.nan)
+                elif col.startswith("pred_p_climb_"):
+                    mapped = np.where(np.isfinite(mapped), np.clip(mapped, 0.0, 1.0), np.nan)
+                out[col] = mapped
+
+    if not qmaps_s:
+        return out
+
+    # Recompute segment-integrated MacCready speed/time/margins using calibrated climb & usable height
+    # so `window_h` and `ss_km` task geometry are preserved without 1D margin distortion.
+    c60_l = np.clip(0.85 * fc_te_lead["wstar_rad"].to_numpy(float), 0.3, 5.0)
+    c60_p = np.clip(0.85 * fc_te_pack["wstar_rad"].to_numpy(float), 0.3, 5.0)
+    if sub_bundle.core60_model is not None:
+        c60_l = np.clip(sub_bundle.core60_model.predict(sub_bundle._align_X(fc_te_lead, sub_bundle.core60_feats)), 0.25, 7.0)
+        c60_p = np.clip(sub_bundle.core60_model.predict(sub_bundle._align_X(fc_te_pack, sub_bundle.core60_feats)), 0.25, 7.0)
+        if "pred_core60_lead_mean" in qmaps_s:
+            scale_l = (out["pred_core60_lead_mean"] / te_raw["pred_core60_lead_mean"].where(te_raw["pred_core60_lead_mean"] > 0.1)).to_dict()
+            s_arr_l = np.array([scale_l.get(tk, 1.0) for tk in fc_te_lead["task_key"]], dtype=float)
+            c60_l = np.clip(c60_l * np.where(np.isfinite(s_arr_l), s_arr_l, 1.0), 0.25, 7.0)
+        if "pred_core60_pack_mean" in qmaps_s:
+            scale_p = (out["pred_core60_pack_mean"] / te_raw["pred_core60_pack_mean"].where(te_raw["pred_core60_pack_mean"] > 0.1)).to_dict()
+            s_arr_p = np.array([scale_p.get(tk, 1.0) for tk in fc_te_pack["task_key"]], dtype=float)
+            c60_p = np.clip(c60_p * np.where(np.isfinite(s_arr_p), s_arr_p, 1.0), 0.25, 7.0)
+
+    u_l = fc_te_lead["cell_usable_m"].to_numpy(float) if "cell_usable_m" in fc_te_lead else fc_te_lead["usable_m"].to_numpy(float)
+    u_p = fc_te_pack["cell_usable_m"].to_numpy(float) if "cell_usable_m" in fc_te_pack else fc_te_pack["usable_m"].to_numpy(float)
+    if sub_bundle.ceiling_model is not None:
+        rl = sub_bundle.ceiling_model.predict(sub_bundle._align_X(fc_te_lead, sub_bundle.ceiling_feats))
+        rp = sub_bundle.ceiling_model.predict(sub_bundle._align_X(fc_te_pack, sub_bundle.ceiling_feats))
+        el_l = fc_te_lead["elev_mean"].to_numpy(float) if "elev_mean" in fc_te_lead else fc_te_lead["route_elev"].to_numpy(float)
+        el_p = fc_te_pack["elev_mean"].to_numpy(float) if "elev_mean" in fc_te_pack else fc_te_pack["route_elev"].to_numpy(float)
+        u_l = fc_te_lead["eff_top_asl"].to_numpy(float) + rl - el_l
+        u_p = fc_te_pack["eff_top_asl"].to_numpy(float) + rp - el_p
+        if "pred_usable_lead_mean" in qmaps_s:
+            du_map = (out["pred_usable_lead_mean"] - te_raw["pred_usable_lead_mean"]).to_dict()
+            du_l = np.array([du_map.get(tk, 0.0) for tk in fc_te_lead["task_key"]], dtype=float)
+            du_p = np.array([du_map.get(tk, 0.0) for tk in fc_te_pack["task_key"]], dtype=float)
+            u_l = u_l + np.where(np.isfinite(du_l), du_l, 0.0)
+            u_p = u_p + np.where(np.isfinite(du_p), du_p, 0.0)
+
+    tl = fc_te_lead["seg_tail"].to_numpy(float)
+    cl = fc_te_lead["seg_cross"].to_numpy(float)
+    tp = fc_te_pack["seg_tail"].to_numpy(float)
+    cp = fc_te_pack["seg_cross"].to_numpy(float)
+    mc_ccc = RW.maccready_task_summary(fc_te_lead, c60_l, tl, cl, u_l, fc_win_map, "CCC", "mc_sub")
+    mc_end = RW.maccready_task_summary(fc_te_lead, c60_l, tl, cl, u_l, fc_win_map, "EN-D", "mc_end")
+    mc_enc = RW.maccready_task_summary(fc_te_pack, c60_p, tp, cp, u_p, fc_win_map, "EN-C", "mc_enc")
+    out["mc_sub_speed_lead_kmh"] = mc_ccc["mc_sub_speed_kmh"]
+    out["mc_sub_time_lead_h"] = mc_ccc["mc_sub_time_h"]
+    out["mc_sub_margin_lead_h"] = mc_ccc["mc_sub_margin_h"]
+    out["mc_sub_margin_pack_h"] = mc_enc["mc_enc_margin_h"]
+    out["mc_sub_unflyable_share"] = mc_ccc["mc_sub_unflyable_share"]
+    out["mc_sub_margin_ccc_h"] = mc_ccc["mc_sub_margin_h"]
+    out["mc_sub_margin_end_h"] = mc_end["mc_end_margin_h"]
+    out["mc_sub_margin_enc_h"] = mc_enc["mc_enc_margin_h"]
+    return out
 
 
 def evaluate_tasks_v2_and_hourly_qm(
@@ -1841,34 +1998,54 @@ def evaluate_tasks_v2_and_hourly_qm(
     thermal_rows: int = 400_000,
     seed: int = 7,
 ) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
-    """Leakage-free 5-fold competition-grouped CV of hourly Task Model v2 on 2022+ forecasts.
+    """Leakage-free 5-fold competition-grouped CV comparing 5 task architectures on 2022+ forecasts:
 
-    Compares three forecast calibration modes per model and blend:
-      - raw         unmodified hourly Open-Meteo tables -> hourly route features -> Task v2 + pilot model
-      - hourly_qm   in-fold chip-hour Quantile Maps (preserving wind direction) applied before hourly features
-      - feature_qm  in-fold Quantile Maps fitted on task-level hourly features
+      1. `v1_strict`        5 h route weather + strict prior-event site history (`raw`, `full_qm`)
+      2. `hybrid_v1_pilot`  `v1_strict` winner time + convex blend of `v1_strict` & `PilotModelBundle` goal (`raw`, `full_qm`)
+      3. `v2_slim_no_sub`   compact 1 h ETA/diurnal/terrain (~52 feats) + `PilotModelBundle` goal (`raw`, `hourly_qm`, `feature_qm`)
+      4. `v2_slim`          `v2_slim_no_sub` + regularized inner-OOF thermal sub-models (~62 feats) (`raw`, `hourly_qm`, `feature_qm`)
+      5. `v2_full`          full 169-feature `M4_forecast_compat` + inner-OOF sub-models + `PilotModelBundle` (`raw`, `hourly_qm`, `feature_qm`)
 
-    Writes outputs to `out_dir / "task_v2"`: `task_v2_e2e_scores.csv`, `task_v2_paired_bootstrap.csv`,
-    `task_v2_blend_cv.json`, and `hourly_forecast_calibration.json`.
+    Writes legacy outputs (`task_v2_e2e_scores.csv`, `task_v2_paired_bootstrap.csv`, `task_v2_blend_cv.json`,
+    `hourly_forecast_calibration.json`) plus multi-architecture showdown artifacts (`arch_e2e_scores.csv`,
+    `v2_vs_v1_paired_bootstrap.csv`, `v2_vs_v1_summary.json`) to `out_dir / "task_v2"`.
     """
     v2_out = out_dir / "task_v2"
     v2_out.mkdir(parents=True, exist_ok=True)
 
-    t_all = TM2.build_base_task_table(db)
-    if not len(t_all):
+    t_raw = TM2.build_base_task_table(db)
+    if not len(t_raw):
         return pd.DataFrame(), {"error": "empty tasks table"}, {}
 
-    seg_all = RW.routes_segments(db, t_all)
-    chips_route = set(seg_all["chip_id"].unique())
-    cells_route = set(seg_all["cell_id"].unique())
-    era_tables = RW.load_era5_hourly_tables(
-        db, chips=None, cells_needed=cells_route, include_land=False,
-    )
+    base_strict = [f for f in TM2.STRICT_BASE_FEATURES if f in t_raw and t_raw[f].notna().any()]
+    meta_cols = ["task_key", "event_key", "site_id", "date", "ss_km", "winner_h", "winner_kmh", "goal_share", "launched"]
+    for opt_c in ("field_mean", "field_top10", "ccc_share", "start_time", "deadline", "utc_offset_h", "lat", "lon"):
+        if opt_c in t_raw and opt_c not in meta_cols and opt_c not in base_strict:
+            meta_cols.append(opt_c)
+    # Clean base-only table (contains ZERO ERA5 weather columns so forecast inference can never leak ERA5).
+    t_all = t_raw[list(dict.fromkeys(meta_cols + base_strict))].copy()
 
-    era_wx, era_diag = RW.extract_hourly_route_features(
+    seg_all = RW.routes_segments(db, t_all)
+    cells_route = set(seg_all["cell_id"].unique())
+    era_tables = RW.load_era5_hourly_tables(db, chips=None, cells_needed=cells_route, include_land=False)
+
+    # Extract ERA5 1h features (for v2_*) and ERA5 5h features (for v1_strict / hybrid_v1_pilot) separately.
+    era_v2_wx, era_diag = RW.extract_hourly_route_features(
         t_all, seg_all, era_tables, include_terrain=True, include_land=False, return_panels=True,
     )
-    t_all = t_all.merge(era_wx, left_on="task_key", right_index=True, how="left")
+    rt_v1 = TM.routes(db, t_all)
+    sc_df = pd.read_parquet(db / "site_chips.parquet", columns=["site_id", "chip_id", "in_area"])
+    area_map = {s_: g.loc[g["in_area"].fillna(False).astype(bool), "chip_id"].to_numpy() for s_, g in sc_df.groupby("site_id")}
+    st_all, en_all = TM.windows(t_all)
+    need_v1_rows = []
+    for i, r in enumerate(t_all.itertuples(index=False)):
+        chips_i = rt_v1[r.task_key][0] if r.task_key in rt_v1 else area_map.get(r.site_id, np.array([], int))
+        need_v1_rows += TM.need_rows(r.task_key, chips_i, st_all.iloc[i], en_all.iloc[i])
+    need_v1_all = pd.DataFrame(need_v1_rows, columns=["task_key", "chip_id", "time"])
+    legs_v1 = {k: v[1] for k, v in rt_v1.items()}
+    era_v1_raw = _v1_features_1h_aware(need_v1_all, era_tables, legs_v1)
+    v1_ren = {c: f"v1_{c}" for c in TM.WEATHER if c in era_v1_raw}
+    era_v1_wx = era_v1_raw[list(v1_ren)].rename(columns=v1_ren)
 
     t_eval = t_all[t_all["date"].dt.year >= from_year].reset_index(drop=True)
     t_pre = t_all[t_all["date"].dt.year < from_year].reset_index(drop=True)
@@ -1878,15 +2055,18 @@ def evaluate_tasks_v2_and_hourly_qm(
 
     eval_keys = set(t_eval["task_key"])
     seg_eval = seg_all[seg_all["task_key"].isin(eval_keys)].copy()
+    need_v1_eval = need_v1_all[need_v1_all["task_key"].isin(eval_keys)].copy()
     sub_data = TM2.load_thermal_sub_datasets(db, era_tables, thermal_rows=thermal_rows, seed=seed)
-    pilot_all = TM2.build_pilot_table(db, t_all)
+    pilot_all = TM2.build_pilot_table(db, t_raw)
 
-    # Assemble raw hourly tables per forecast model once, recording wind coverage.
+    # Assemble raw hourly tables per forecast model once, recording both task-level and segment-level wind coverage.
     wind_cache_dir = db / "weather" / "hist_forecast"
     fc_raw_tables: dict[str, dict[str, pd.DataFrame | None]] = {}
-    fc_raw_wx: dict[str, pd.DataFrame] = {}
+    fc_raw_wx_v2: dict[str, pd.DataFrame] = {}
+    fc_raw_wx_v1: dict[str, pd.DataFrame] = {}
     fc_raw_diag: dict[str, dict[str, Any]] = {}
     wind_cov: dict[str, float] = {}
+    seg_wind_cov: dict[str, float] = {}
 
     for spec in selected:
         mid = spec["id"]
@@ -1904,185 +2084,389 @@ def evaluate_tasks_v2_and_hourly_qm(
         wx_m, diag_m = RW.extract_hourly_route_features(
             t_eval, seg_eval, tbls, include_terrain=True, include_land=False, return_panels=True,
         )
-        has_data = wx_m["t2m_c"].notna() if "t2m_c" in wx_m else wx_m["t2m_mean"].notna()
-        has_data = has_data | wx_m["blh_mean"].notna()
+        has_data = wx_m["t2m_mean"].notna() | wx_m["blh_mean"].notna()
         wx_m = wx_m[has_data]
         if len(wx_m) >= 15:
+            cov_keys = set(wx_m.index)
+            need_m = need_v1_eval[need_v1_eval["task_key"].isin(cov_keys)]
+            wx_v1_m = _v1_features_1h_aware(need_m, tbls, legs_v1)
+            wx_v1_m = wx_v1_m[[c for c in v1_ren if c in wx_v1_m]].rename(columns=v1_ren).reindex(wx_m.index)
+
             fc_raw_tables[mid] = tbls
-            fc_raw_wx[mid] = wx_m
+            fc_raw_wx_v2[mid] = wx_m
+            fc_raw_wx_v1[mid] = wx_v1_m
             fc_raw_diag[mid] = diag_m
             wind_cov[mid] = round(float(wx_m["wind_flt_mean"].notna().mean()), 4)
+            seg_cov_s = diag_m["seg_wind_cov_by_task"].reindex(wx_m.index)
+            seg_wind_cov[mid] = round(float(seg_cov_s.mean()), 4) if len(seg_cov_s.dropna()) else 0.0
 
     active_mids = sorted(fc_raw_tables.keys())
     if not active_mids:
         return pd.DataFrame(), {"error": "no forecast models with sufficient 2022+ task overlap"}, {}
 
-    # Precompute chip-hours per task for leakage-free in-fold hourly QM fitting.
-    lead_eval = era_diag["lead_panel"]
-    lead_eval = lead_eval[lead_eval["task_key"].isin(eval_keys)]
-    task_chip_times = lead_eval[["task_key", "chip_id", "time"]].drop_duplicates()
+    # All (task_key, chip_id, time) across slots + leader + pack for strictly leak-free in-fold hourly QM.
+    all_eval_ct = era_diag["all_chip_times"]
+    all_eval_ct = all_eval_ct[all_eval_ct["task_key"].isin(eval_keys)].drop_duplicates(["task_key", "chip_id", "time"])
 
-    base_strict = [f for f in TM2.STRICT_BASE_FEATURES if f in t_all and t_all[f].notna().any()]
-    core_cols = [f for f in RW.HOURLY_CORE_FEATURES + RW.TERRAIN_ROUTE_FEATURES if f in t_all and t_all[f].notna().any()]
-    qm_feature_cols = [f for f in RW.HOURLY_CORE_FEATURES if f in t_all and t_all[f].notna().any()]
+    v1_wx_cols = [c for c in v1_ren.values() if c in era_v1_wx and era_v1_wx[c].notna().any()]
+    v1_qm_cols = [f"v1_{c}" for c in ALL_QM_FEATURES if f"v1_{c}" in v1_wx_cols]
+    core_cols = [f for f in RW.HOURLY_CORE_FEATURES + RW.TERRAIN_ROUTE_FEATURES if f in era_v2_wx and era_v2_wx[f].notna().any()]
+    slim_wx_cols = [f for f in RW.SLIM_HOURLY_FEATURES + RW.SLIM_TERRAIN_FEATURES if f in era_v2_wx and era_v2_wx[f].notna().any()]
+    qm_wx_scalar_cols = [
+        f for f in RW.HOURLY_CORE_FEATURES + TERRAIN_WX_QM_COLS
+        if f in era_v2_wx and era_v2_wx[f].notna().any()
+    ]
 
-    gkf = GroupKFold(n_splits=min(5, n_ev))
-    era_oof_k = np.full(len(t_eval), np.nan)
-    era_oof_g = np.full(len(t_eval), np.nan)
+    ARCH_MODES: dict[str, tuple[str, ...]] = {
+        "v1_strict": ("raw", "full_qm"),
+        "hybrid_v1_pilot": ("raw", "full_qm"),
+        "v2_slim_no_sub": ("raw", "hourly_qm", "feature_qm"),
+        "v2_slim": ("raw", "hourly_qm", "feature_qm"),
+        "v2_full": ("raw", "hourly_qm", "feature_qm"),
+    }
+    PRIMARY_ARCH = "v2_slim"
 
-    modes = ("raw", "hourly_qm", "feature_qm")
-    oof_preds: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {
-        (mid, mode): (np.full(len(t_eval), np.nan), np.full(len(t_eval), np.nan))
+    era_oof: dict[str, tuple[np.ndarray, np.ndarray]] = {
+        arch: (np.full(len(t_eval), np.nan), np.full(len(t_eval), np.nan))
+        for arch in ARCH_MODES
+    }
+    fc_oof: dict[tuple[str, str, str], tuple[np.ndarray, np.ndarray]] = {
+        (arch, mid, mode): (np.full(len(t_eval), np.nan), np.full(len(t_eval), np.nan))
+        for arch, m_list in ARCH_MODES.items()
         for mid in active_mids
-        for mode in modes
+        for mode in m_list
     }
 
+    has_pilots = len(pilot_all) >= 50
+    gkf = GroupKFold(n_splits=min(5, n_ev))
+
+    def _fit_task_and_pilot(
+        tr_df_arch: pd.DataFrame,
+        feats_arch: list[str],
+        p_tr_f: pd.DataFrame,
+        fold_seed: int,
+        use_pilot: bool,
+    ) -> tuple[Any, Any, TM2.PilotModelBundle | None, float]:
+        tk_sub = tr_df_arch.dropna(subset=["winner_kmh"])
+        mk_a = TM2.make_task_regressor(seed=fold_seed).fit(tk_sub[feats_arch], tk_sub["winner_kmh"])
+        tg_sub = tr_df_arch.dropna(subset=["goal_share"])
+        mg_a = TM2.make_task_regressor(seed=fold_seed).fit(tg_sub[feats_arch], tg_sub["goal_share"])
+        if not use_pilot or len(p_tr_f) < 50:
+            return mk_a, mg_a, None, 1.0
+        pb_a = TM2.PilotModelBundle(seed=fold_seed, fit_speed=False).fit(
+            p_tr_f, tr_df_arch, feats_arch, group_col="event_key",
+        )
+        in_tg_a, _ = TM2._oof_task_goal_and_speed(tr_df_arch, feats_arch, "event_key", seed=seed, need_speed=False)
+        in_pg_a = pb_a.train_oof_task_goal_.reindex(tr_df_arch["task_key"]).to_numpy(dtype=np.float64)
+        w_ga = (
+            TM2._fit_convex_weight(tr_df_arch["goal_share"].to_numpy(float), in_tg_a, in_pg_a)
+            if np.isfinite(in_pg_a).any() else 0.5
+        )
+        return mk_a, mg_a, pb_a, w_ga
+
+    def _eval_arch(
+        df_in: pd.DataFrame,
+        feats_arch: list[str],
+        mk_a: Any,
+        mg_a: Any,
+        pb_a: TM2.PilotModelBundle | None,
+        w_ga: float,
+        p_te_f: pd.DataFrame,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        X = pd.DataFrame({c: (df_in[c].to_numpy(float) if c in df_in else np.nan) for c in feats_arch}, index=df_in.index)
+        pk = np.maximum(5.0, mk_a.predict(X))
+        pg = np.clip(mg_a.predict(X), 0.0, 1.0)
+        if pb_a is not None and len(p_te_f):
+            p_agg, _ = pb_a.predict(p_te_f, df_in, feats_arch)
+            pg_p = p_agg["pilot_goal_share"].to_numpy(float)
+            pg = np.where(np.isfinite(pg_p), w_ga * pg + (1.0 - w_ga) * pg_p, pg)
+        return pk, pg
+
     for fold_i, (tr_i, te_i) in enumerate(gkf.split(t_eval, groups=t_eval["event_key"])):
-        tr_df = pd.concat([t_pre, t_eval.iloc[tr_i]], ignore_index=True)
-        te_df = t_eval.iloc[te_i].copy()
-        tr_events = set(tr_df["event_key"].unique())
+        tr_base = pd.concat([t_pre, t_eval.iloc[tr_i]], ignore_index=True)
+        te_base = t_eval.iloc[te_i].copy()
+        tr_events = set(tr_base["event_key"].unique())
+        tr_keys = set(tr_base["task_key"])
         tr_eval_keys = set(t_eval.iloc[tr_i]["task_key"])
-        te_keys = list(te_df["task_key"])
+        te_keys = list(te_base["task_key"])
         te_key_set = set(te_keys)
 
-        # 1. Fit in-fold thermal sub-models on training events only (ERA5).
-        sub_bundle = TM2.ThermalSubBundle(seed=seed + fold_i).fit(sub_data, group_col="event_key", train_groups=tr_events)
-        tr_keys = set(tr_df["task_key"])
-        tr_sub = sub_bundle.predict_task_features(
-            era_diag["lead_panel"][era_diag["lead_panel"]["task_key"].isin(tr_keys)],
-            era_diag["pack_panel"][era_diag["pack_panel"]["task_key"].isin(tr_keys)],
-            pd.Index(tr_df["task_key"]),
-            era_diag["task_window_h"],
+        p_tr = pilot_all[pilot_all["task_key"].isin(tr_keys)] if has_pilots else pd.DataFrame()
+        p_te = pilot_all[pilot_all["task_key"].isin(te_key_set)] if has_pilots else pd.DataFrame()
+
+        # 1. Leakage-free inner-OOF thermal sub-model bundles (standard for v2_full, regularized for v2_slim).
+        sub_full = TM2.ThermalSubBundle(seed=seed + fold_i, regularized=False).fit(
+            sub_data, group_col="event_key", train_groups=tr_events,
         )
-        te_era_sub = sub_bundle.predict_task_features(
+        tr_sub_full = TM2.compute_oof_sub_features(
+            tr_base, sub_data, era_diag["lead_panel"], era_diag["pack_panel"], era_diag["task_window_h"],
+            split_col="event_key", seed=seed + fold_i, regularized=False, fallback_bundle=sub_full,
+        )
+        te_era_sub_full = sub_full.predict_task_features(
             era_diag["lead_panel"][era_diag["lead_panel"]["task_key"].isin(te_key_set)],
             era_diag["pack_panel"][era_diag["pack_panel"]["task_key"].isin(te_key_set)],
-            pd.Index(te_df["task_key"]),
-            era_diag["task_window_h"],
+            pd.Index(te_base["task_key"]), era_diag["task_window_h"],
         )
-        tr_m4 = tr_df.merge(tr_sub, left_on="task_key", right_index=True, how="left")
-        te_era_m4 = te_df.merge(te_era_sub, left_on="task_key", right_index=True, how="left")
 
-        sub_cols_ok = [c for c in TM2.THERMAL_SUB_FEATURES if tr_m4[c].notna().any()]
-        feats_v2 = base_strict + core_cols + sub_cols_ok
+        sub_slim = TM2.ThermalSubBundle(seed=seed + 200 + fold_i, regularized=True).fit(
+            sub_data, group_col="event_key", train_groups=tr_events,
+        )
+        tr_sub_slim = TM2.compute_oof_sub_features(
+            tr_base, sub_data, era_diag["lead_panel"], era_diag["pack_panel"], era_diag["task_window_h"],
+            split_col="event_key", seed=seed + 200 + fold_i, regularized=True, fallback_bundle=sub_slim,
+        )
+        te_era_sub_slim = sub_slim.predict_task_features(
+            era_diag["lead_panel"][era_diag["lead_panel"]["task_key"].isin(te_key_set)],
+            era_diag["pack_panel"][era_diag["pack_panel"]["task_key"].isin(te_key_set)],
+            pd.Index(te_base["task_key"]), era_diag["task_window_h"],
+        )
 
-        # 2. Fit task-level regressors + pilot-level model on training fold (ERA5).
-        tr_k = tr_m4.dropna(subset=["winner_kmh"])
-        mk = TM2.make_task_regressor(seed=seed + fold_i).fit(tr_k[feats_v2], tr_k["winner_kmh"])
-        tr_g = tr_m4.dropna(subset=["goal_share"])
-        mg = TM2.make_task_regressor(seed=seed + fold_i).fit(tr_g[feats_v2], tr_g["goal_share"])
+        # Assemble clean ERA5 train/test tables for v1 and v2.
+        tr_v1 = tr_base.merge(era_v1_wx, left_on="task_key", right_index=True, how="left")
+        te_era_v1 = te_base.merge(era_v1_wx, left_on="task_key", right_index=True, how="left")
 
-        p_tr = pilot_all[pilot_all["task_key"].isin(tr_keys)]
-        p_te = pilot_all[pilot_all["task_key"].isin(te_key_set)]
-        pb = TM2.PilotModelBundle(seed=seed + fold_i).fit(p_tr, tr_m4, feats_v2, group_col="event_key") if len(p_tr) >= 50 else None
+        tr_v2_core = tr_base.merge(era_v2_wx, left_on="task_key", right_index=True, how="left")
+        te_era_v2_core = te_base.merge(era_v2_wx, left_on="task_key", right_index=True, how="left")
 
-        def _predict_v2(df_in: pd.DataFrame, p_sub: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-            X = pd.DataFrame({c: (df_in[c].to_numpy(float) if c in df_in else np.nan) for c in feats_v2}, index=df_in.index)
-            pk = np.maximum(5.0, mk.predict(X))
-            pg = np.clip(mg.predict(X), 0.0, 1.0)
-            if pb is not None and len(p_sub):
-                p_agg, _ = pb.predict(p_sub, df_in, feats_v2)
-                pg_p = p_agg["pilot_goal_share"].to_numpy(float)
-                # Combine task & pilot goal share (50/50 balanced blend when pilot predictions exist).
-                pg = np.where(np.isfinite(pg_p), 0.5 * pg + 0.5 * pg_p, pg)
-            return pk, pg
+        tr_v2_full = tr_v2_core.merge(tr_sub_full, left_on="task_key", right_index=True, how="left")
+        te_era_v2_full = te_era_v2_core.merge(te_era_sub_full, left_on="task_key", right_index=True, how="left")
 
-        era_oof_k[te_i], era_oof_g[te_i] = _predict_v2(te_era_m4, p_te)
+        tr_v2_slim = tr_v2_core.merge(tr_sub_slim, left_on="task_key", right_index=True, how="left")
+        te_era_v2_slim = te_era_v2_core.merge(te_era_sub_slim, left_on="task_key", right_index=True, how="left")
 
-        tr_ct = task_chip_times[task_chip_times["task_key"].isin(tr_eval_keys)][["chip_id", "time"]].drop_duplicates()
-        era_tr_wx = t_eval.iloc[tr_i].set_index("task_key")
+        feats_v1 = base_strict + v1_wx_cols
+        feats_slim_nosub = base_strict + slim_wx_cols
+        slim_sub_ok = [c for c in TM2.SLIM_THERMAL_SUB_FEATURES if tr_v2_slim[c].notna().any()]
+        full_sub_ok = [c for c in TM2.THERMAL_SUB_FEATURES if tr_v2_full[c].notna().any()]
+        feats_slim = feats_slim_nosub + slim_sub_ok
+        feats_full = base_strict + core_cols + full_sub_ok
 
+        # 2. Fit all 5 architectures on ERA5 training fold.
+        mk_v1, mg_v1, pb_hyb, wg_hyb = _fit_task_and_pilot(tr_v1, feats_v1, p_tr, seed + fold_i, use_pilot=has_pilots)
+        mk_sn, mg_sn, pb_sn, wg_sn = _fit_task_and_pilot(tr_v2_core, feats_slim_nosub, p_tr, seed + 100 + fold_i, use_pilot=has_pilots)
+        mk_sl, mg_sl, pb_sl, wg_sl = _fit_task_and_pilot(tr_v2_slim, feats_slim, p_tr, seed + 200 + fold_i, use_pilot=has_pilots)
+        mk_fu, mg_fu, pb_fu, wg_fu = _fit_task_and_pilot(tr_v2_full, feats_full, p_tr, seed + 300 + fold_i, use_pilot=has_pilots)
+
+        # Score ERA5 test fold for every architecture.
+        era_oof["v1_strict"][0][te_i], era_oof["v1_strict"][1][te_i] = _eval_arch(te_era_v1, feats_v1, mk_v1, mg_v1, None, 1.0, p_te)
+        era_oof["hybrid_v1_pilot"][0][te_i], era_oof["hybrid_v1_pilot"][1][te_i] = _eval_arch(te_era_v1, feats_v1, mk_v1, mg_v1, pb_hyb, wg_hyb, p_te)
+        era_oof["v2_slim_no_sub"][0][te_i], era_oof["v2_slim_no_sub"][1][te_i] = _eval_arch(te_era_v2_core, feats_slim_nosub, mk_sn, mg_sn, pb_sn, wg_sn, p_te)
+        era_oof["v2_slim"][0][te_i], era_oof["v2_slim"][1][te_i] = _eval_arch(te_era_v2_slim, feats_slim, mk_sl, mg_sl, pb_sl, wg_sl, p_te)
+        era_oof["v2_full"][0][te_i], era_oof["v2_full"][1][te_i] = _eval_arch(te_era_v2_full, feats_full, mk_fu, mg_fu, pb_fu, wg_fu, p_te)
+
+        tr_ct = all_eval_ct[all_eval_ct["task_key"].isin(tr_eval_keys)][["chip_id", "time"]].drop_duplicates()
+        era_tr_v2 = era_v2_wx.reindex(list(tr_eval_keys))
+        era_tr_v1 = era_v1_wx.reindex(list(tr_eval_keys))
+
+        # 3. Score every forecast model across all architectures & modes on clean base-only test slices.
         for mid in active_mids:
-            wx_raw = fc_raw_wx[mid]
-            te_present = [idx for idx, tk in zip(te_i, te_keys) if tk in wx_raw.index]
+            wx_v2_raw = fc_raw_wx_v2[mid]
+            wx_v1_raw = fc_raw_wx_v1[mid]
+            te_present = [idx for idx, tk in zip(te_i, te_keys) if tk in wx_v2_raw.index]
             if not te_present:
                 continue
-            te_sub_df = t_eval.loc[te_present].copy()
-            te_sub_keys = set(te_sub_df["task_key"])
-            p_te_m = p_te[p_te["task_key"].isin(te_sub_keys)]
+            te_sub_base = t_eval.loc[te_present].copy()  # contains ONLY meta + base_strict (zero ERA5 wx!)
+            te_sub_keys = list(te_sub_base["task_key"])
+            te_sub_key_set = set(te_sub_keys)
+            p_te_m = p_te[p_te["task_key"].isin(te_sub_key_set)] if has_pilots else pd.DataFrame()
+            tr_matched = [tk for tk in tr_eval_keys if tk in wx_v2_raw.index]
 
-            # Mode 1: raw hourly forecast
-            diag_r = fc_raw_diag[mid]
-            te_wx_r = wx_raw.loc[te_sub_df["task_key"]]
-            sub_r = sub_bundle.predict_task_features(
-                diag_r["lead_panel"][diag_r["lead_panel"]["task_key"].isin(te_sub_keys)],
-                diag_r["pack_panel"][diag_r["pack_panel"]["task_key"].isin(te_sub_keys)],
-                pd.Index(te_sub_df["task_key"]),
-                diag_r["task_window_h"],
+            # ── 3a. v1_strict & hybrid_v1_pilot (`raw` and `full_qm`) ──
+            df_v1_r = te_sub_base.merge(wx_v1_raw.loc[te_sub_keys], left_on="task_key", right_index=True, how="left")
+            fc_oof[("v1_strict", mid, "raw")][0][te_present], fc_oof[("v1_strict", mid, "raw")][1][te_present] = _eval_arch(
+                df_v1_r, feats_v1, mk_v1, mg_v1, None, 1.0, p_te_m,
             )
-            df_r = te_sub_df[base_strict + ["task_key", "event_key", "site_id"]].merge(
-                te_wx_r, left_on="task_key", right_index=True, how="left",
-            ).merge(sub_r, left_on="task_key", right_index=True, how="left")
-            oof_preds[(mid, "raw")][0][te_present], oof_preds[(mid, "raw")][1][te_present] = _predict_v2(df_r, p_te_m)
+            fc_oof[("hybrid_v1_pilot", mid, "raw")][0][te_present], fc_oof[("hybrid_v1_pilot", mid, "raw")][1][te_present] = _eval_arch(
+                df_v1_r, feats_v1, mk_v1, mg_v1, pb_hyb, wg_hyb, p_te_m,
+            )
 
-            # Mode 2: hourly_qm (chip-hour QM fitted strictly on training-fold chip-hours)
+            df_v1_q = df_v1_r.copy()
+            if len(tr_matched) >= 25:
+                src_v1 = wx_v1_raw.loc[tr_matched]
+                ref_v1 = era_tr_v1.loc[tr_matched]
+                for col in v1_qm_cols:
+                    if col in src_v1 and col in ref_v1 and col in df_v1_q:
+                        qm_1 = fit_quantile_map(src_v1[col].to_numpy(float), ref_v1[col].to_numpy(float), min_pairs=25)
+                        if qm_1 is not None:
+                            df_v1_q[col] = apply_quantile_map(df_v1_q[col].to_numpy(float), qm_1)
+            fc_oof[("v1_strict", mid, "full_qm")][0][te_present], fc_oof[("v1_strict", mid, "full_qm")][1][te_present] = _eval_arch(
+                df_v1_q, feats_v1, mk_v1, mg_v1, None, 1.0, p_te_m,
+            )
+            fc_oof[("hybrid_v1_pilot", mid, "full_qm")][0][te_present], fc_oof[("hybrid_v1_pilot", mid, "full_qm")][1][te_present] = _eval_arch(
+                df_v1_q, feats_v1, mk_v1, mg_v1, pb_hyb, wg_hyb, p_te_m,
+            )
+
+            # ── 3b. v2 architectures: Mode `raw` ──
+            diag_r = fc_raw_diag[mid]
+            te_wx_r = wx_v2_raw.loc[te_sub_keys]
+            te_lead_r = diag_r["lead_panel"][diag_r["lead_panel"]["task_key"].isin(te_sub_key_set)]
+            te_pack_r = diag_r["pack_panel"][diag_r["pack_panel"]["task_key"].isin(te_sub_key_set)]
+            sub_r_full = sub_full.predict_task_features(te_lead_r, te_pack_r, pd.Index(te_sub_keys), diag_r["task_window_h"])
+            sub_r_slim = sub_slim.predict_task_features(te_lead_r, te_pack_r, pd.Index(te_sub_keys), diag_r["task_window_h"])
+
+            df_core_r = te_sub_base.merge(te_wx_r, left_on="task_key", right_index=True, how="left")
+            df_slim_r = df_core_r.merge(sub_r_slim, left_on="task_key", right_index=True, how="left")
+            df_full_r = df_core_r.merge(sub_r_full, left_on="task_key", right_index=True, how="left")
+
+            fc_oof[("v2_slim_no_sub", mid, "raw")][0][te_present], fc_oof[("v2_slim_no_sub", mid, "raw")][1][te_present] = _eval_arch(
+                df_core_r, feats_slim_nosub, mk_sn, mg_sn, pb_sn, wg_sn, p_te_m,
+            )
+            fc_oof[("v2_slim", mid, "raw")][0][te_present], fc_oof[("v2_slim", mid, "raw")][1][te_present] = _eval_arch(
+                df_slim_r, feats_slim, mk_sl, mg_sl, pb_sl, wg_sl, p_te_m,
+            )
+            fc_oof[("v2_full", mid, "raw")][0][te_present], fc_oof[("v2_full", mid, "raw")][1][te_present] = _eval_arch(
+                df_full_r, feats_full, mk_fu, mg_fu, pb_fu, wg_fu, p_te_m,
+            )
+
+            # ── 3c. v2 architectures: Mode `hourly_qm` ──
             hqm = RW.fit_hourly_qmaps(fc_raw_tables[mid], era_tables, tr_ct, min_pairs=40)
             if hqm:
                 qm_tbls = RW.apply_hourly_qmaps(fc_raw_tables[mid], hqm, include_wind=True)
-                seg_te_m = seg_eval[seg_eval["task_key"].isin(te_sub_keys)]
+                seg_te_m = seg_eval[seg_eval["task_key"].isin(te_sub_key_set)]
                 te_wx_q, diag_q = RW.extract_hourly_route_features(
-                    te_sub_df, seg_te_m, qm_tbls, include_terrain=True, include_land=False, return_panels=True,
+                    te_sub_base, seg_te_m, qm_tbls, include_terrain=True, include_land=False, return_panels=True,
                 )
-                sub_q = sub_bundle.predict_task_features(
-                    diag_q["lead_panel"], diag_q["pack_panel"], pd.Index(te_sub_df["task_key"]), diag_q["task_window_h"],
+                sub_q_full = sub_full.predict_task_features(
+                    diag_q["lead_panel"], diag_q["pack_panel"], pd.Index(te_sub_keys), diag_q["task_window_h"],
                 )
-                df_q = te_sub_df[base_strict + ["task_key", "event_key", "site_id"]].merge(
-                    te_wx_q, left_on="task_key", right_index=True, how="left",
-                ).merge(sub_q, left_on="task_key", right_index=True, how="left")
-                oof_preds[(mid, "hourly_qm")][0][te_present], oof_preds[(mid, "hourly_qm")][1][te_present] = _predict_v2(df_q, p_te_m)
-            else:
-                oof_preds[(mid, "hourly_qm")][0][te_present] = oof_preds[(mid, "raw")][0][te_present]
-                oof_preds[(mid, "hourly_qm")][1][te_present] = oof_preds[(mid, "raw")][1][te_present]
+                sub_q_slim = sub_slim.predict_task_features(
+                    diag_q["lead_panel"], diag_q["pack_panel"], pd.Index(te_sub_keys), diag_q["task_window_h"],
+                )
+                df_core_q = te_sub_base.merge(te_wx_q, left_on="task_key", right_index=True, how="left")
+                df_slim_q = df_core_q.merge(sub_q_slim, left_on="task_key", right_index=True, how="left")
+                df_full_q = df_core_q.merge(sub_q_full, left_on="task_key", right_index=True, how="left")
 
-            # Mode 3: feature_qm (task-level feature QM on training-fold matched tasks)
-            tr_matched = [tk for tk in tr_eval_keys if tk in wx_raw.index]
-            df_fq = df_r.copy()
+                fc_oof[("v2_slim_no_sub", mid, "hourly_qm")][0][te_present], fc_oof[("v2_slim_no_sub", mid, "hourly_qm")][1][te_present] = _eval_arch(
+                    df_core_q, feats_slim_nosub, mk_sn, mg_sn, pb_sn, wg_sn, p_te_m,
+                )
+                fc_oof[("v2_slim", mid, "hourly_qm")][0][te_present], fc_oof[("v2_slim", mid, "hourly_qm")][1][te_present] = _eval_arch(
+                    df_slim_q, feats_slim, mk_sl, mg_sl, pb_sl, wg_sl, p_te_m,
+                )
+                fc_oof[("v2_full", mid, "hourly_qm")][0][te_present], fc_oof[("v2_full", mid, "hourly_qm")][1][te_present] = _eval_arch(
+                    df_full_q, feats_full, mk_fu, mg_fu, pb_fu, wg_fu, p_te_m,
+                )
+            else:
+                for arch_v2 in ("v2_slim_no_sub", "v2_slim", "v2_full"):
+                    fc_oof[(arch_v2, mid, "hourly_qm")][0][te_present] = fc_oof[(arch_v2, mid, "raw")][0][te_present]
+                    fc_oof[(arch_v2, mid, "hourly_qm")][1][te_present] = fc_oof[(arch_v2, mid, "raw")][1][te_present]
+
+            # ── 3d. v2 architectures: Mode `feature_qm` (including sub-model scalars + recomputed MacCready) ──
+            df_core_fq = df_core_r.copy()
             if len(tr_matched) >= 25:
-                src_tr = wx_raw.loc[tr_matched]
-                ref_tr = era_tr_wx.loc[tr_matched]
-                for col in qm_feature_cols:
-                    if col in src_tr and col in ref_tr and col in df_fq:
+                src_tr = wx_v2_raw.loc[tr_matched]
+                ref_tr = era_tr_v2.loc[tr_matched]
+                for col in qm_wx_scalar_cols:
+                    if col in src_tr and col in ref_tr and col in df_core_fq:
                         qm_f = fit_quantile_map(src_tr[col].to_numpy(float), ref_tr[col].to_numpy(float), min_pairs=25)
                         if qm_f is not None:
-                            df_fq[col] = apply_quantile_map(df_fq[col].to_numpy(float), qm_f)
-            oof_preds[(mid, "feature_qm")][0][te_present], oof_preds[(mid, "feature_qm")][1][te_present] = _predict_v2(df_fq, p_te_m)
+                            df_core_fq[col] = apply_quantile_map(df_core_fq[col].to_numpy(float), qm_f)
 
-    # Score individual models and blends.
-    e2e_rows = [{"model": "era5_reanalysis_1h", "mode": "reanalysis", **_task_eval_metrics(t_eval, era_oof_k, era_oof_g)}]
-    for mid in active_mids:
-        for mode in modes:
-            pk, pg = oof_preds[(mid, mode)]
-            met = _task_eval_metrics(t_eval, pk, pg)
-            ok_m = np.isfinite(pk) & t_eval["winner_kmh"].notna().to_numpy()
-            era_pair = _task_eval_metrics(t_eval.loc[ok_m], era_oof_k[ok_m], era_oof_g[ok_m]) if ok_m.any() else {}
-            rel = (
-                round(met["winner_time_mae_min"] / max(era_pair["winner_time_mae_min"], 1.0), 4)
-                if met.get("winner_time_mae_min") and era_pair.get("winner_time_mae_min")
-                else None
+            tr_match_set = set(tr_matched)
+            tr_lead_m = diag_r["lead_panel"][diag_r["lead_panel"]["task_key"].isin(tr_match_set)]
+            tr_pack_m = diag_r["pack_panel"][diag_r["pack_panel"]["task_key"].isin(tr_match_set)]
+            sub_fq_slim = _sub_features_with_qm(
+                sub_slim, tr_lead_m, tr_pack_m, te_lead_r, te_pack_r,
+                tr_matched, te_sub_keys, diag_r["task_window_h"], tr_sub_slim,
             )
-            e2e_rows.append({
-                "model": mid, "mode": mode, "wind_cov": wind_cov.get(mid), **met,
-                "era5_pair_time_mae_min": era_pair.get("winner_time_mae_min"),
-                "rel_time_mae_vs_era5": rel,
-            })
+            sub_fq_full = _sub_features_with_qm(
+                sub_full, tr_lead_m, tr_pack_m, te_lead_r, te_pack_r,
+                tr_matched, te_sub_keys, diag_r["task_window_h"], tr_sub_full,
+            )
+            df_slim_fq = df_core_fq.merge(sub_fq_slim, left_on="task_key", right_index=True, how="left")
+            df_full_fq = df_core_fq.merge(sub_fq_full, left_on="task_key", right_index=True, how="left")
 
+            fc_oof[("v2_slim_no_sub", mid, "feature_qm")][0][te_present], fc_oof[("v2_slim_no_sub", mid, "feature_qm")][1][te_present] = _eval_arch(
+                df_core_fq, feats_slim_nosub, mk_sn, mg_sn, pb_sn, wg_sn, p_te_m,
+            )
+            fc_oof[("v2_slim", mid, "feature_qm")][0][te_present], fc_oof[("v2_slim", mid, "feature_qm")][1][te_present] = _eval_arch(
+                df_slim_fq, feats_slim, mk_sl, mg_sl, pb_sl, wg_sl, p_te_m,
+            )
+            fc_oof[("v2_full", mid, "feature_qm")][0][te_present], fc_oof[("v2_full", mid, "feature_qm")][1][te_present] = _eval_arch(
+                df_full_fq, feats_full, mk_fu, mg_fu, pb_fu, wg_fu, p_te_m,
+            )
+
+    # ── 4. Score individual models & blends per architecture ─────────────────
     wind_global_w = (wind_cv.get("clean_wind_hierarchy") or {}).get("global") or {}
     comp_global_w = multivar_weights.get("global") or {}
 
-    blend_cv: dict[str, Any] = {}
-    blend_preds: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
-    for mode in modes:
-        K_mat = np.column_stack([oof_preds[(m, mode)][0] for m in active_mids])
-        G_mat = np.column_stack([oof_preds[(m, mode)][1] for m in active_mids])
+    arch_rows: list[dict[str, Any]] = []
+    arch_blend_cv: dict[str, dict[str, Any]] = {}
+    arch_equal_blends: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
+
+    for arch, m_list in ARCH_MODES.items():
+        era_k_a, era_g_a = era_oof[arch]
+        arch_rows.append({
+            "arch": arch, "model": "era5_reanalysis", "mode": "reanalysis",
+            "wind_cov": None, "seg_wind_cov": None,
+            **_task_eval_metrics(t_eval, era_k_a, era_g_a),
+        })
+        for mid in active_mids:
+            for mode in m_list:
+                pk, pg = fc_oof[(arch, mid, mode)]
+                met = _task_eval_metrics(t_eval, pk, pg)
+                ok_m = np.isfinite(pk) & t_eval["winner_kmh"].notna().to_numpy()
+                era_pair = _task_eval_metrics(t_eval.loc[ok_m], era_k_a[ok_m], era_g_a[ok_m]) if ok_m.any() else {}
+                rel = (
+                    round(met["winner_time_mae_min"] / max(era_pair["winner_time_mae_min"], 1.0), 4)
+                    if met.get("winner_time_mae_min") and era_pair.get("winner_time_mae_min")
+                    else None
+                )
+                arch_rows.append({
+                    "arch": arch, "model": mid, "mode": mode,
+                    "wind_cov": wind_cov.get(mid), "seg_wind_cov": seg_wind_cov.get(mid),
+                    **met,
+                    "era5_pair_time_mae_min": era_pair.get("winner_time_mae_min"),
+                    "rel_time_mae_vs_era5": rel,
+                })
+
+        b_cv_a: dict[str, Any] = {}
+        for mode in m_list:
+            K_mat = np.column_stack([fc_oof[(arch, m, mode)][0] for m in active_mids])
+            G_mat = np.column_stack([fc_oof[(arch, m, mode)][1] for m in active_mids])
+            valid_row = np.isfinite(K_mat).sum(axis=1) >= 2
+            if not valid_row.any():
+                continue
+            sub_t = t_eval.loc[valid_row].reset_index(drop=True)
+            Km, Gm = K_mat[valid_row], G_mat[valid_row]
+            strategies: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            with np.errstate(all="ignore"):
+                strategies["equal_mean"] = (np.nanmean(Km, axis=1), np.nanmean(Gm, axis=1))
+                strategies["median"] = (np.nanmedian(Km, axis=1), np.nanmedian(Gm, axis=1))
+            for sname, wdict in (("wind_weighted", wind_global_w), ("multivar_weighted", comp_global_w)):
+                if not wdict:
+                    continue
+                wv = np.array([wdict.get(m, 0.0) for m in active_mids], dtype=float)
+                ok_k, ok_g = np.isfinite(Km), np.isfinite(Gm)
+                wk, wg = np.where(ok_k, wv[None, :], 0.0), np.where(ok_g, wv[None, :], 0.0)
+                pk = np.where(wk.sum(axis=1) > 0, (np.where(ok_k, Km, 0.0) * wk).sum(axis=1) / np.maximum(wk.sum(axis=1), 1e-9), np.nan)
+                pg = np.where(wg.sum(axis=1) > 0, (np.where(ok_g, Gm, 0.0) * wg).sum(axis=1) / np.maximum(wg.sum(axis=1), 1e-9), np.nan)
+                strategies[sname] = (pk, pg)
+            b_cv_a[mode] = {sname: _task_eval_metrics(sub_t, pk, pg) for sname, (pk, pg) in strategies.items()}
+            b_cv_a[mode]["era5_reanalysis_1h"] = _task_eval_metrics(sub_t, era_k_a[valid_row], era_g_a[valid_row])
+
+            eq_fk, eq_fg = np.full(len(t_eval), np.nan), np.full(len(t_eval), np.nan)
+            eq_fk[valid_row], eq_fg[valid_row] = strategies["equal_mean"]
+            arch_equal_blends[(arch, mode)] = (eq_fk, eq_fg)
+        arch_blend_cv[arch] = b_cv_a
+
+    # ── 5. Legacy primary (`v2_slim`) outputs for backward compatibility ─────
+    modes_v2 = ARCH_MODES[PRIMARY_ARCH]
+    era_oof_k, era_oof_g = era_oof[PRIMARY_ARCH]
+    oof_preds_primary = {(mid, mode): fc_oof[(PRIMARY_ARCH, mid, mode)] for mid in active_mids for mode in modes_v2}
+    blend_cv = arch_blend_cv[PRIMARY_ARCH]
+
+    blend_preds_primary: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
+    for mode in modes_v2:
+        K_mat = np.column_stack([oof_preds_primary[(m, mode)][0] for m in active_mids])
+        G_mat = np.column_stack([oof_preds_primary[(m, mode)][1] for m in active_mids])
         valid_row = np.isfinite(K_mat).sum(axis=1) >= 2
         if not valid_row.any():
             continue
-        sub_t = t_eval.loc[valid_row].reset_index(drop=True)
         Km, Gm = K_mat[valid_row], G_mat[valid_row]
-        strategies: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        strats_p: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         with np.errstate(all="ignore"):
-            strategies["equal_mean"] = (np.nanmean(Km, axis=1), np.nanmean(Gm, axis=1))
-            strategies["median"] = (np.nanmedian(Km, axis=1), np.nanmedian(Gm, axis=1))
+            strats_p["equal_mean"] = (np.nanmean(Km, axis=1), np.nanmean(Gm, axis=1))
+            strats_p["median"] = (np.nanmedian(Km, axis=1), np.nanmedian(Gm, axis=1))
         for sname, wdict in (("wind_weighted", wind_global_w), ("multivar_weighted", comp_global_w)):
             if not wdict:
                 continue
@@ -2091,60 +2475,159 @@ def evaluate_tasks_v2_and_hourly_qm(
             wk, wg = np.where(ok_k, wv[None, :], 0.0), np.where(ok_g, wv[None, :], 0.0)
             pk = np.where(wk.sum(axis=1) > 0, (np.where(ok_k, Km, 0.0) * wk).sum(axis=1) / np.maximum(wk.sum(axis=1), 1e-9), np.nan)
             pg = np.where(wg.sum(axis=1) > 0, (np.where(ok_g, Gm, 0.0) * wg).sum(axis=1) / np.maximum(wg.sum(axis=1), 1e-9), np.nan)
-            strategies[sname] = (pk, pg)
-        blend_cv[mode] = {sname: _task_eval_metrics(sub_t, pk, pg) for sname, (pk, pg) in strategies.items()}
-        blend_cv[mode]["era5_reanalysis_1h"] = _task_eval_metrics(sub_t, era_oof_k[valid_row], era_oof_g[valid_row])
-        for sname, (pk, pg) in strategies.items():
+            strats_p[sname] = (pk, pg)
+        for sname, (pk, pg) in strats_p.items():
             fk, fg = np.full(len(t_eval), np.nan), np.full(len(t_eval), np.nan)
             fk[valid_row], fg[valid_row] = pk, pg
-            blend_preds[(sname, mode)] = (fk, fg)
+            blend_preds_primary[(sname, mode)] = (fk, fg)
 
     def _best_blend(mode_name: str) -> tuple[str | None, float]:
         bm = blend_cv.get(mode_name) or {}
-        for key in ("multivar_weighted", "wind_weighted", "equal_mean"):
+        for key in ("equal_mean", "wind_weighted", "multivar_weighted"):
             if key in bm and bm[key].get("winner_time_mae_min") is not None:
                 return key, float(bm[key]["winner_time_mae_min"])
         return None, float("inf")
 
-    mode_maes = {m: _best_blend(m)[1] for m in modes if m in blend_cv}
+    mode_maes = {m: _best_blend(m)[1] for m in modes_v2 if m in blend_cv}
     rec_mode = min(mode_maes, key=mode_maes.get) if mode_maes else "raw"
     rec_strat = _best_blend(rec_mode)[0]
     ref_blend = (rec_strat, rec_mode) if rec_strat else None
 
-    paired_rows = paired_task_comparisons(t_eval, (era_oof_k, era_oof_g), oof_preds, blend_preds, ref_blend)
+    paired_rows = paired_task_comparisons(t_eval, (era_oof_k, era_oof_g), oof_preds_primary, blend_preds_primary, ref_blend)
     apply_test = next(
         (r for r in paired_rows if r["comparison"] == "blend_mode_vs_raw" and r["a"] == f"{rec_strat}/{rec_mode}"),
         None,
     )
     rec_apply = bool(rec_mode != "raw" and apply_test is not None and apply_test["time_significant"] and apply_test["time_diff_min"] < 0)
 
+    # ── 6. Paired Multi-Architecture Showdown (`v2_vs_v1_paired_bootstrap.csv`) ─
+    evs = t_eval["event_key"].astype(str).to_numpy()
+    showdown_rows: list[dict[str, Any]] = []
+
+    def _add_showdown(scope: str, comp_tag: str, label_a: str, pred_a: tuple[np.ndarray, np.ndarray], label_b: str, pred_b: tuple[np.ndarray, np.ndarray]) -> None:
+        ta, ga = _winner_time_err(t_eval, pred_a[0]), _goal_err(t_eval, pred_a[1])
+        tb, gb = _winner_time_err(t_eval, pred_b[0]), _goal_err(t_eval, pred_b[1])
+        tm = paired_bootstrap_diff(evs, ta, tb, n_iter=PAIRED_BOOTSTRAP_ITERS)
+        if not tm.get("tasks"):
+            return
+        gm = paired_bootstrap_diff(evs, ga, gb, n_iter=PAIRED_BOOTSTRAP_ITERS)
+        showdown_rows.append({
+            "scope": scope,
+            "comparison": comp_tag,
+            "a": label_a,
+            "b": label_b,
+            "tasks": tm["tasks"],
+            "events": tm["events"],
+            "time_mae_a_min": tm["mean_a"],
+            "time_mae_b_min": tm["mean_b"],
+            "time_diff_min": tm["mean_diff"],
+            "time_diff_ci95": tm.get("ci95"),
+            "time_significant": tm.get("significant"),
+            "goal_mae_a_pts": gm.get("mean_a"),
+            "goal_mae_b_pts": gm.get("mean_b"),
+            "goal_diff_pts": gm.get("mean_diff"),
+            "goal_diff_ci95": gm.get("ci95"),
+            "goal_significant": gm.get("significant"),
+        })
+
+    # Scope A: zero-leakage `equal_mean` blend across covered models
+    if ("v1_strict", "full_qm") in arch_equal_blends:
+        ref_v1_q = arch_equal_blends[("v1_strict", "full_qm")]
+        ref_v1_r = arch_equal_blends[("v1_strict", "raw")]
+        for arch, m_list in ARCH_MODES.items():
+            for mode in m_list:
+                if (arch, mode) not in arch_equal_blends:
+                    continue
+                if not (arch == "v1_strict" and mode == "full_qm"):
+                    _add_showdown("equal_mean_blend", "vs_v1_strict_full_qm", f"{arch}/{mode}", arch_equal_blends[(arch, mode)], "v1_strict/full_qm", ref_v1_q)
+                if not (arch == "v1_strict" and mode == "raw"):
+                    _add_showdown("equal_mean_blend", "vs_v1_strict_raw", f"{arch}/{mode}", arch_equal_blends[(arch, mode)], "v1_strict/raw", ref_v1_r)
+        for mode in ("raw", "hourly_qm", "feature_qm"):
+            if ("v2_slim", mode) in arch_equal_blends and ("v2_full", mode) in arch_equal_blends:
+                _add_showdown("equal_mean_blend", "slim_vs_full", f"v2_slim/{mode}", arch_equal_blends[("v2_slim", mode)], f"v2_full/{mode}", arch_equal_blends[("v2_full", mode)])
+            if ("v2_slim", mode) in arch_equal_blends and ("v2_slim_no_sub", mode) in arch_equal_blends:
+                _add_showdown("equal_mean_blend", "sub_vs_no_sub", f"v2_slim/{mode}", arch_equal_blends[("v2_slim", mode)], f"v2_slim_no_sub/{mode}", arch_equal_blends[("v2_slim_no_sub", mode)])
+            if ("v2_slim", mode) in arch_equal_blends and ("hybrid_v1_pilot", "full_qm") in arch_equal_blends:
+                _add_showdown("equal_mean_blend", "v2_slim_vs_hybrid_v1", f"v2_slim/{mode}", arch_equal_blends[("v2_slim", mode)], "hybrid_v1_pilot/full_qm", arch_equal_blends[("hybrid_v1_pilot", "full_qm")])
+
+    # Scope B: `ecmwf_ifs` single model (the strongest global operational model)
+    if "ecmwf_ifs" in active_mids:
+        ifs_v1_q = fc_oof[("v1_strict", "ecmwf_ifs", "full_qm")]
+        ifs_v1_r = fc_oof[("v1_strict", "ecmwf_ifs", "raw")]
+        for arch, m_list in ARCH_MODES.items():
+            for mode in m_list:
+                cand = fc_oof[(arch, "ecmwf_ifs", mode)]
+                if not (arch == "v1_strict" and mode == "full_qm"):
+                    _add_showdown("ecmwf_ifs", "vs_v1_strict_full_qm", f"{arch}/{mode}", cand, "v1_strict/full_qm", ifs_v1_q)
+                if not (arch == "v1_strict" and mode == "raw"):
+                    _add_showdown("ecmwf_ifs", "vs_v1_strict_raw", f"{arch}/{mode}", cand, "v1_strict/raw", ifs_v1_r)
+        for mode in ("raw", "hourly_qm", "feature_qm"):
+            _add_showdown("ecmwf_ifs", "slim_vs_full", f"v2_slim/{mode}", fc_oof[("v2_slim", "ecmwf_ifs", mode)], f"v2_full/{mode}", fc_oof[("v2_full", "ecmwf_ifs", mode)])
+            _add_showdown("ecmwf_ifs", "sub_vs_no_sub", f"v2_slim/{mode}", fc_oof[("v2_slim", "ecmwf_ifs", mode)], f"v2_slim_no_sub/{mode}", fc_oof[("v2_slim_no_sub", "ecmwf_ifs", mode)])
+            _add_showdown("ecmwf_ifs", "v2_slim_vs_hybrid_v1", f"v2_slim/{mode}", fc_oof[("v2_slim", "ecmwf_ifs", mode)], "hybrid_v1_pilot/full_qm", fc_oof[("hybrid_v1_pilot", "ecmwf_ifs", "full_qm")])
+
+    # Scope C: ERA5 reanalysis head-to-head on identical 2022+ tasks
+    for arch in ("hybrid_v1_pilot", "v2_slim_no_sub", "v2_slim", "v2_full"):
+        _add_showdown("era5_2022plus", "vs_v1_strict_era5", f"{arch}/era5", era_oof[arch], "v1_strict/era5", era_oof["v1_strict"])
+
     # Fit final full-sample chip-hour QMs per model for export.
-    all_eval_ct = task_chip_times[["chip_id", "time"]].drop_duplicates()
+    all_ct_dedup = all_eval_ct[["chip_id", "time"]].drop_duplicates()
     full_hqms: dict[str, Any] = {}
     for mid in active_mids:
         full_hqms[mid] = {
             "parcel_excess_c": float((trigger_cv.get(mid) or {}).get("recommended_excess_c", 1.0)),
             "wind_cov": wind_cov.get(mid),
-            "hourly_quantile_maps": RW.fit_hourly_qmaps(fc_raw_tables[mid], era_tables, all_eval_ct, min_pairs=40),
+            "seg_wind_cov": seg_wind_cov.get(mid),
+            "hourly_quantile_maps": RW.fit_hourly_qmaps(fc_raw_tables[mid], era_tables, all_ct_dedup, min_pairs=40),
         }
+
+    arch_df = pd.DataFrame(arch_rows)
+    e2e_df = arch_df[arch_df["arch"] == PRIMARY_ARCH].drop(columns=["arch"]).reset_index(drop=True)
+    if len(e2e_df):
+        e2e_df.loc[e2e_df["model"] == "era5_reanalysis", "model"] = "era5_reanalysis_1h"
+
+    showdown_summary = {
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "from_year": from_year,
+        "primary_arch": PRIMARY_ARCH,
+        "wind_cov_by_model": wind_cov,
+        "seg_wind_cov_by_model": seg_wind_cov,
+        "equal_mean_blend_by_arch": {
+            arch: {
+                mode: (arch_blend_cv.get(arch, {}).get(mode, {}).get("equal_mean"))
+                for mode in m_list
+                if "equal_mean" in (arch_blend_cv.get(arch, {}).get(mode) or {})
+            }
+            for arch, m_list in ARCH_MODES.items()
+        },
+        "era5_2022plus_by_arch": {
+            arch: _task_eval_metrics(t_eval, era_oof[arch][0], era_oof[arch][1])
+            for arch in ARCH_MODES
+        },
+        "paired_bootstrap": showdown_rows,
+    }
 
     cal_v2 = {
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "from_year": from_year,
+        "primary_arch": PRIMARY_ARCH,
         "levels_native_1h_share": era_diag["levels_native_1h_share"],
         "recommended_qm_mode": rec_mode,
         "recommended_strategy": rec_strat,
         "recommended_apply": rec_apply,
         "recommended_apply_test": apply_test,
         "blend_cv_by_mode": blend_cv,
+        "arch_blend_cv": arch_blend_cv,
         "paired_bootstrap": paired_rows,
         "models": full_hqms,
     }
 
-    e2e_df = pd.DataFrame(e2e_rows)
     e2e_df.to_csv(v2_out / "task_v2_e2e_scores.csv", index=False)
+    arch_df.to_csv(v2_out / "arch_e2e_scores.csv", index=False)
     pd.DataFrame(paired_rows).to_csv(v2_out / "task_v2_paired_bootstrap.csv", index=False)
+    pd.DataFrame(showdown_rows).to_csv(v2_out / "v2_vs_v1_paired_bootstrap.csv", index=False)
     (v2_out / "task_v2_blend_cv.json").write_text(json.dumps(blend_cv, indent=2), encoding="utf-8")
+    (v2_out / "v2_vs_v1_summary.json").write_text(json.dumps(showdown_summary, indent=2), encoding="utf-8")
     (v2_out / "hourly_forecast_calibration.json").write_text(json.dumps(cal_v2, indent=2), encoding="utf-8")
     return e2e_df, blend_cv, cal_v2
 
@@ -2283,11 +2766,51 @@ def main() -> None:
     if not selected:
         raise SystemExit(f"No valid models in --models={args.models!r}. Valid: {list(MODEL_BY_ID)}")
 
+    def _print_v2_summary(v2_df: pd.DataFrame, v2_blend: dict[str, Any], v2_cal: dict[str, Any]) -> None:
+        if len(v2_df):
+            cols = [
+                c for c in [
+                    "model", "mode", "wind_cov", "seg_wind_cov", "tasks_time",
+                    "winner_time_mae_min", "within_15_min", "goal_share_mae_pts", "rel_time_mae_vs_era5",
+                ] if c in v2_df
+            ]
+            print(v2_df[cols].to_string(index=False), flush=True)
+        if v2_blend:
+            print(f"\nTask v2 ({v2_cal.get('primary_arch', 'v2_slim')}) recommended QM mode: {v2_cal.get('recommended_qm_mode')} (apply={v2_cal.get('recommended_apply')})", flush=True)
+            for mode, strats in v2_blend.items():
+                print(f"  [{mode}]", flush=True)
+                for sname, met in strats.items():
+                    if met.get("tasks_time"):
+                        print(f"    {sname:18s}: time_MAE={met['winner_time_mae_min']:.2f} min  <=15m={met['within_15_min']:.1%}  goal_MAE={met.get('goal_share_mae_pts', float('nan')):.2f} pts", flush=True)
+        sum_p = out / "task_v2" / "v2_vs_v1_summary.json"
+        if sum_p.exists():
+            sh = json.loads(sum_p.read_text(encoding="utf-8"))
+            print("\n=== Paired 5-Architecture Showdown (`equal_mean` blend, zero weight leakage) ===", flush=True)
+            for arch, m_dict in (sh.get("equal_mean_blend_by_arch") or {}).items():
+                for mode, met in (m_dict or {}).items():
+                    if met and met.get("tasks_time"):
+                        print(f"  {arch:17s} [{mode:10s}]: time_MAE={met['winner_time_mae_min']:.2f} min  <=15m={met['within_15_min']:.1%}  goal_MAE={met.get('goal_share_mae_pts', float('nan')):.2f} pts", flush=True)
+            pb_rows = [r for r in (sh.get("paired_bootstrap") or []) if r["comparison"] in ("vs_v1_strict_full_qm", "slim_vs_full", "sub_vs_no_sub", "v2_slim_vs_hybrid_v1")]
+            if pb_rows:
+                print("\nKey paired bootstrap diffs (A - B, negative = A better):", flush=True)
+                for r in pb_rows:
+                    lo, hi = r["time_diff_ci95"]
+                    glo, ghi = r["goal_diff_ci95"]
+                    t_star = "*" if r["time_significant"] else " "
+                    g_star = "*" if r["goal_significant"] else " "
+                    print(
+                        f"  [{r['scope']:16s}] {r['a']:26s} vs {r['b']:24s}: "
+                        f"time {r['time_diff_min']:+.2f}m [{lo:+.2f},{hi:+.2f}]{t_star} | "
+                        f"goal {r['goal_diff_pts']:+.2f}pt [{glo:+.2f},{ghi:+.2f}]{g_star}  (n={r['tasks']})",
+                        flush=True,
+                    )
+
     if args.backfill_route_wind:
         print("=== Backfilling missing 2022+ task route chip-hours in hist_forecast/ ===", flush=True)
         backfill_route_wind_caches(
             args.db, selected, from_year=args.from_year, pause=pause_s,
-            api_url=args.api_url, timeout=args.timeout, batch_chips=args.batch_chips, max_sites=args.max_sites,
+            api_url=args.api_url, timeout=args.timeout, batch_chips=args.batch_chips,
+            workers=args.workers, max_sites=args.max_sites,
         )
         if args.download_only:
             return
@@ -2297,21 +2820,12 @@ def main() -> None:
         trigger_cv = json.loads((out / "parcel_trigger_cv.json").read_text(encoding="utf-8")) if (out / "parcel_trigger_cv.json").exists() else {}
         w_cv = json.loads((out / "wind_clean_cv.json").read_text(encoding="utf-8")) if (out / "wind_clean_cv.json").exists() else {}
         mw_payload = json.loads((out / "forecast_multivar_weights.json").read_text(encoding="utf-8")) if (out / "forecast_multivar_weights.json").exists() else {}
-        print("\n=== Pillar 4b: Hourly Task Model v2 & Chip-Hour Quantile Mapping (5-fold CV) ===", flush=True)
+        print("\n=== Pillar 4b: Hourly Task Model v2.1 & Paired 5-Architecture Showdown (5-fold CV) ===", flush=True)
         v2_df, v2_blend, v2_cal = evaluate_tasks_v2_and_hourly_qm(
             args.db, selected, thermo_tables, trigger_cv, w_cv, mw_payload, args.from_year, out,
             thermal_rows=args.thermal_rows,
         )
-        if len(v2_df):
-            cols = [c for c in ["model", "mode", "wind_cov", "tasks_time", "winner_time_mae_min", "within_15_min", "goal_share_mae_pts", "rel_time_mae_vs_era5"] if c in v2_df]
-            print(v2_df[cols].to_string(index=False), flush=True)
-        if v2_blend:
-            print(f"\nTask v2 recommended QM mode: {v2_cal.get('recommended_qm_mode')} (apply={v2_cal.get('recommended_apply')})", flush=True)
-            for mode, strats in v2_blend.items():
-                print(f"  [{mode}]", flush=True)
-                for sname, met in strats.items():
-                    if met.get("tasks_time"):
-                        print(f"    {sname:18s}: time_MAE={met['winner_time_mae_min']:.2f} min  <=15m={met['within_15_min']:.1%}  goal_MAE={met.get('goal_share_mae_pts', float('nan')):.2f} pts", flush=True)
+        _print_v2_summary(v2_df, v2_blend, v2_cal)
         print(f"\nSaved Task v2 forecast verification to {out / 'task_v2'}", flush=True)
         return
 
@@ -2413,21 +2927,12 @@ def main() -> None:
             print("  (* = 95% CI excludes 0)", flush=True)
 
     if args.task_v2:
-        print("\n=== Pillar 4b: Hourly Task Model v2 & Chip-Hour Quantile Mapping (5-fold CV) ===", flush=True)
+        print("\n=== Pillar 4b: Hourly Task Model v2.1 & Paired 5-Architecture Showdown (5-fold CV) ===", flush=True)
         v2_df, v2_blend, v2_cal = evaluate_tasks_v2_and_hourly_qm(
             args.db, selected, thermo_tables, trigger_cv, w_cv, mw_payload, args.from_year, out,
             thermal_rows=args.thermal_rows,
         )
-        if len(v2_df):
-            cols = [c for c in ["model", "mode", "wind_cov", "tasks_time", "winner_time_mae_min", "within_15_min", "goal_share_mae_pts", "rel_time_mae_vs_era5"] if c in v2_df]
-            print(v2_df[cols].to_string(index=False), flush=True)
-        if v2_blend:
-            print(f"\nTask v2 recommended QM mode: {v2_cal.get('recommended_qm_mode')} (apply={v2_cal.get('recommended_apply')})", flush=True)
-            for mode, strats in v2_blend.items():
-                print(f"  [{mode}]", flush=True)
-                for sname, met in strats.items():
-                    if met.get("tasks_time"):
-                        print(f"    {sname:18s}: time_MAE={met['winner_time_mae_min']:.2f} min  <=15m={met['within_15_min']:.1%}  goal_MAE={met.get('goal_share_mae_pts', float('nan')):.2f} pts", flush=True)
+        _print_v2_summary(v2_df, v2_blend, v2_cal)
 
     if args.regional_centroid_check > 0:
         print(f"\n=== Optional regional centroid vs chip-centre check (n={args.regional_centroid_check}) ===", flush=True)
