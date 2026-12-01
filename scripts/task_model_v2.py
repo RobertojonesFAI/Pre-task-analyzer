@@ -1465,7 +1465,7 @@ def main() -> None:
             ablation_rows.append({"split": split_label, "stage": sname, **sc})
             tag = "ev" if split_col == "event_key" else "site"
             if sname in (
-                "M1_task_v1_5h", "M1_task_v1_strict", "M2_hourly_1h", "M3_slim_no_sub",
+                "M0_baseline_strict", "M1_task_v1_5h", "M1_task_v1_strict", "M2_hourly_1h", "M3_slim_no_sub",
                 "M4_forecast_compat", "M4_thermal_mc", "M4_slim", "M5_pilot_agg", "M5_blend", "M5_slim_blend",
             ):
                 pred_out[f"{sname}_kmh_{tag}"] = pk
@@ -1609,9 +1609,25 @@ def main() -> None:
         _save_model_if_lgb(stopped_clf, models_dir / "stopped.txt")
         imp_frames.append(_feature_importance(stopped_clf, stopped_feats, "stopped"))
 
+    # Also persist compact nested-array JSON for slim models so API export works with or without lightgbm.
+    from pta import lgb_compact as LC
+
+    compact_slim = {
+        "winner_kmh_slim": LC.compact_from_estimator(mk_slim, slim_task_feats, sigmoid=False),
+        "goal_share_slim": LC.compact_from_estimator(mg_slim, slim_task_feats, sigmoid=False),
+        "sub_core60_slim": LC.compact_from_estimator(slim_sub.core60_model, slim_sub.core60_feats, sigmoid=False) if slim_sub.core60_model is not None else None,
+        "sub_ceiling_slim": LC.compact_from_estimator(slim_sub.ceiling_model, slim_sub.ceiling_feats, sigmoid=False) if slim_sub.ceiling_model is not None else None,
+        "sub_climb_prob_slim": LC.compact_from_estimator(slim_sub.climb_model, slim_sub.climb_feats, sigmoid=True) if slim_sub.climb_model is not None else None,
+        "pilot_goal_slim": LC.compact_from_estimator(slim_pilot.goal_model, slim_pilot.feat_cols, sigmoid=True) if (slim_pilot is not None and slim_pilot.goal_model is not None) else None,
+        "stopped": LC.compact_from_estimator(stopped_clf, stopped_feats, sigmoid=True) if stopped_clf is not None else None,
+    }
+    (models_dir / "compact_slim.json").write_text(json.dumps(compact_slim, separators=(",", ":")), encoding="utf-8")
+
     # Write outputs.
     save_feat_cols = ["task_key"] + [c for c in full_task_feats if c in t_full]
     t_full[save_feat_cols].to_parquet(out / "features_task.parquet", index=False)
+    save_slim_cols = ["task_key"] + [c for c in slim_task_feats if c in t_slim]
+    t_slim[save_slim_cols].to_parquet(out / "features_task_slim.parquet", index=False)
     pred_out.to_parquet(out / "predictions.parquet", index=False)
     if len(event_pilot_oof):
         event_pilot_oof.to_parquet(out / "pilot_predictions.parquet", index=False)

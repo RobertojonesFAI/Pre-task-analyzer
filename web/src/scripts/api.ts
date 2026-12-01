@@ -36,31 +36,36 @@ export type ModelPrediction = {
   region: "global" | "regional";
   resolution_km: number;
   blh_source: "native" | "parcel";
+  qm_applied?: boolean;
   winner_kmh: number;
   winner_h: number | null;
   goal_share: number;
+  stopped_prob?: number | null;
   weather: Record<string, number | null>;
 };
 
 export type BlendSummary = {
   n_models: number;
-  median: { winner_kmh: number; winner_h: number | null; goal_share: number };
-  mean: { winner_kmh: number; winner_h: number | null; goal_share: number };
+  mean: { winner_kmh: number; winner_h: number | null; goal_share: number; stopped_prob?: number | null };
+  median: { winner_kmh: number; winner_h: number | null; goal_share: number; stopped_prob?: number | null };
   range: {
     winner_kmh: [number, number];
     winner_h: [number, number] | null;
     goal_share: [number, number];
+    stopped_prob?: [number, number] | null;
   };
 };
 
 export type Prediction = {
   source?: "era5" | "forecast";
+  model_version?: string;
   date?: string;
   ss_km: number;
   route_km: number;
   winner_kmh: number;
   winner_h: number | null;
   goal_share: number;
+  stopped_prob?: number | null;
   window_utc: [string, string];
   weather: Record<string, number | null>;
   blend?: BlendSummary;

@@ -174,13 +174,14 @@ _SURF_CORE = [
 ]
 _W100 = ["wind_speed_100m", "wind_direction_100m"]
 _W80_120 = ["wind_speed_80m", "wind_direction_80m", "wind_speed_120m", "wind_direction_120m"]
-_LEVELS_850_700 = [
+_LEVELS_UPPER = [
+    "temperature_925hPa", "geopotential_height_925hPa", "wind_speed_925hPa", "wind_direction_925hPa",
     "temperature_850hPa", "geopotential_height_850hPa", "wind_speed_850hPa", "wind_direction_850hPa",
-    "relative_humidity_850hPa", "temperature_700hPa", "geopotential_height_700hPa", "wind_speed_700hPa",
-    "wind_direction_700hPa", "relative_humidity_700hPa",
-]
-_LEVELS_PARCEL = [
-    "temperature_925hPa", "geopotential_height_925hPa", "temperature_600hPa", "geopotential_height_600hPa",
+    "relative_humidity_850hPa",
+    "temperature_700hPa", "geopotential_height_700hPa", "wind_speed_700hPa", "wind_direction_700hPa",
+    "relative_humidity_700hPa",
+    "temperature_600hPa", "geopotential_height_600hPa", "wind_speed_600hPa", "wind_direction_600hPa",
+    "geopotential_height_500hPa", "wind_speed_500hPa", "wind_direction_500hPa",
 ]
 
 # Request only the variables each Open-Meteo slug actually publishes to minimize server work and latency.
@@ -189,45 +190,45 @@ SLUG_VARS: dict[str, list[str]] = {
         *_SURF_CORE, "boundary_layer_height", "cape", "convective_inhibition",
         *_W100, "wind_gusts_10m", "soil_temperature_0_to_7cm", "soil_moisture_0_to_7cm",
     ],
-    "ecmwf_ifs025": [*_LEVELS_850_700, *_LEVELS_PARCEL],
+    "ecmwf_ifs025": [*_LEVELS_UPPER],
     "ecmwf_aifs025_single": [
         *_SURF_CORE, *_W100, "soil_temperature_0_to_7cm", "soil_moisture_0_to_7cm",
-        *_LEVELS_850_700, *_LEVELS_PARCEL,
+        *_LEVELS_UPPER,
     ],
     "gfs_global": [
         *_SURF_CORE, "boundary_layer_height", "cape", "convective_inhibition",
         *_W100, "wind_gusts_10m", "soil_temperature_0_to_10cm", "soil_moisture_0_to_10cm",
-        "freezing_level_height", *_LEVELS_850_700,
+        "freezing_level_height", *_LEVELS_UPPER,
     ],
     "icon_global": [
         *_SURF_CORE, "cape", *_W100, "wind_gusts_10m", "soil_temperature_0cm",
-        "soil_moisture_0_to_1cm", "freezing_level_height", *_LEVELS_850_700, *_LEVELS_PARCEL,
+        "soil_moisture_0_to_1cm", "freezing_level_height", *_LEVELS_UPPER,
     ],
     "gem_global": [
         *_SURF_CORE, "cape", *_W80_120, "wind_gusts_10m", "soil_temperature_0_to_10cm",
-        "soil_moisture_0_to_10cm", *_LEVELS_850_700, *_LEVELS_PARCEL,
+        "soil_moisture_0_to_10cm", *_LEVELS_UPPER,
     ],
     "ncep_rrfs_conus": [
         *_SURF_CORE, "boundary_layer_height", "cape", "convective_inhibition",
         *_W100, "wind_gusts_10m", "soil_temperature_0cm", "soil_moisture_0_to_10cm",
-        "freezing_level_height", *_LEVELS_850_700,
+        "freezing_level_height", *_LEVELS_UPPER,
     ],
     "gem_hrdps_continental": [
         *_SURF_CORE, "cape", *_W80_120, "wind_gusts_10m", "soil_temperature_0_to_10cm",
-        "soil_moisture_0_to_10cm", *_LEVELS_850_700, *_LEVELS_PARCEL,
+        "soil_moisture_0_to_10cm", *_LEVELS_UPPER,
     ],
     "icon_d2": [
         *_SURF_CORE, "cape", "convective_inhibition", *_W100, "wind_gusts_10m",
         "soil_temperature_0cm", "soil_moisture_0_to_1cm", "freezing_level_height",
-        *_LEVELS_850_700, *_LEVELS_PARCEL,
+        *_LEVELS_UPPER,
     ],
     "icon_eu": [
         *_SURF_CORE, "cape", "convective_inhibition", *_W100, "wind_gusts_10m",
         "soil_temperature_0cm", "soil_moisture_0_to_1cm", "freezing_level_height",
-        *_LEVELS_850_700, *_LEVELS_PARCEL,
+        *_LEVELS_UPPER,
     ],
     "meteofrance_arome_france": [
-        *_SURF_CORE, "cape", *_W100, "wind_gusts_10m", *_LEVELS_850_700, *_LEVELS_PARCEL,
+        *_SURF_CORE, "cape", *_W100, "wind_gusts_10m", *_LEVELS_UPPER,
     ],
 }
 
@@ -265,6 +266,8 @@ HOURLY_VARS: list[str] = [
     "freezing_level_height",
     "temperature_925hPa",
     "geopotential_height_925hPa",
+    "wind_speed_925hPa",
+    "wind_direction_925hPa",
     "temperature_850hPa",
     "geopotential_height_850hPa",
     "wind_speed_850hPa",
@@ -277,6 +280,11 @@ HOURLY_VARS: list[str] = [
     "relative_humidity_700hPa",
     "temperature_600hPa",
     "geopotential_height_600hPa",
+    "wind_speed_600hPa",
+    "wind_direction_600hPa",
+    "geopotential_height_500hPa",
+    "wind_speed_500hPa",
+    "wind_direction_500hPa",
 ]
 
 # Cache: (chip_id, slug) -> (fetched_at_monotonic, elevation_m, times_str_list, {var: np.ndarray})
@@ -539,10 +547,11 @@ def _parcel_blh_asl(
     z_sfc: float,
     prof_z: list[np.ndarray],
     prof_t: list[np.ndarray],
+    excess_c: float = 1.0,
 ) -> np.ndarray:
     """Estimate convective mixing-layer top (m ASL) via dry-adiabatic parcel intersection
     against the available pressure-level temperature profile (925, 850, 700, 600 hPa).
-    Uses a +1.0 C convective trigger excess when solar heating is active (>= 20 W/m2).
+    Uses `+excess_c` convective trigger excess when solar heating is active (>= 20 W/m2).
     """
     n = len(t2m)
     out = np.full(n, np.nan, dtype=np.float64)
@@ -558,7 +567,7 @@ def _parcel_blh_asl(
         if len(pts) < 2:
             continue
         pts.sort(key=lambda p: p[0])
-        excess = 1.0 if (not math.isnan(rad_wm2[i]) and rad_wm2[i] >= 20.0) else 0.0
+        excess = float(excess_c) if (not math.isnan(rad_wm2[i]) and rad_wm2[i] >= 20.0) else 0.0
         tp0 = ts + excess
         prev_z, prev_diff = pts[0][0], excess
         z_top = pts[-1][0]
@@ -626,6 +635,7 @@ def _build_model_tables(
     chips: list[int],
     spec: dict[str, Any],
     base_tables: dict[str, pd.DataFrame | None],
+    parcel_excess_c: float = 1.0,
 ) -> dict[str, pd.DataFrame | None] | None:
     """Assemble task_model-compatible weather tables for one forecast model across `chips`."""
     static_df = base_tables.get("static")
@@ -709,10 +719,11 @@ def _build_model_tables(
 
         # Boundary-layer height (m above ground_m): native where published, else parcel estimate.
         blh_native = merged["boundary_layer_height"]
-        if np.isfinite(blh_native).all():
+        blh_is_native = np.isfinite(blh_native)
+        if blh_is_native.all():
             blh_m = blh_native
         else:
-            blh_asl = _parcel_blh_asl(t2m, rad, om_elev, prof_z, prof_t)
+            blh_asl = _parcel_blh_asl(t2m, rad, om_elev, prof_z, prof_t, excess_c=parcel_excess_c)
             blh_parcel = np.maximum(0.0, blh_asl - ground_m)
             blh_m = _coalesce(blh_native, blh_parcel)
 
@@ -732,8 +743,11 @@ def _build_model_tables(
         u100 = _coalesce(u100_raw, u100_mid, u80, u10)
         v100 = _coalesce(v100_raw, v100_mid, v80, v10)
 
+        u925, v925 = _wind_uv(merged["wind_speed_925hPa"], merged["wind_direction_925hPa"])
         u850, v850 = _wind_uv(merged["wind_speed_850hPa"], merged["wind_direction_850hPa"])
         u700, v700 = _wind_uv(merged["wind_speed_700hPa"], merged["wind_direction_700hPa"])
+        u600, v600 = _wind_uv(merged["wind_speed_600hPa"], merged["wind_direction_600hPa"])
+        u500, v500 = _wind_uv(merged["wind_speed_500hPa"], merged["wind_direction_500hPa"])
 
         cin = np.abs(merged["convective_inhibition"])  # ERA5 stores CIN as positive J/kg
 
@@ -759,6 +773,7 @@ def _build_model_tables(
             "chip_id": cid,
             "time": times,
             "blh_m": blh_m,
+            "blh_is_native": blh_is_native,
             "cloud_base_m": cloud_base_m,
             "cape": merged["cape"],
             "cin": cin,
@@ -777,15 +792,27 @@ def _build_model_tables(
         }))
         level_frames.append(pd.DataFrame({
             "chip_id": cid,
+            "time": times,
             "time3": times,
+            "t_925": merged["temperature_925hPa"],
             "t_850": merged["temperature_850hPa"],
             "t_700": merged["temperature_700hPa"],
+            "t_600": merged["temperature_600hPa"],
+            "z_925": merged["geopotential_height_925hPa"],
             "z_850": merged["geopotential_height_850hPa"],
             "z_700": merged["geopotential_height_700hPa"],
+            "z_600": merged["geopotential_height_600hPa"],
+            "z_500": merged["geopotential_height_500hPa"],
+            "u_925": u925,
+            "v_925": v925,
             "u_850": u850,
             "v_850": v850,
             "u_700": u700,
             "v_700": v700,
+            "u_600": u600,
+            "v_600": v600,
+            "u_500": u500,
+            "v_500": v500,
             "rh_700": merged["relative_humidity_700hPa"],
             "rh_850": merged["relative_humidity_850hPa"],
         }))
@@ -811,6 +838,7 @@ def fetch_models(
     model_ids: list[str],
     target_date: date,
     base_tables: dict[str, pd.DataFrame | None],
+    parcel_excess_by_model: dict[str, float] | None = None,
 ) -> tuple[dict[str, dict[str, pd.DataFrame | None]], list[dict[str, str]]]:
     """Download (or serve from cache) forecast weather tables for each requested model.
 
@@ -852,7 +880,8 @@ def fetch_models(
         if failed:
             skipped.append({"id": spec["id"], "reason": f"fetch failed ({slug_errors[failed[0]]})"})
             continue
-        tbls = _build_model_tables(chip_list, spec, base_tables)
+        exc_c = float((parcel_excess_by_model or {}).get(spec["id"], 1.0))
+        tbls = _build_model_tables(chip_list, spec, base_tables, parcel_excess_c=exc_c)
         if tbls is None:
             skipped.append({"id": spec["id"], "reason": "no data returned"})
             continue
