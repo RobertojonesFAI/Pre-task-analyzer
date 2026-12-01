@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Export Task Model v2-slim artifacts for the browser (`web_data/`) and prediction API.
+
+Reads the trained outputs of `scripts/task_model_v2.py` (`DB/models/task_v2/`) and the chip-hour
+quantile maps from `scripts/forecast_multivar_eval.py` (`DB/models/forecast_multivar_eval/task_v2/`)
+without re-running cross-validation (~10-15 s total), and writes:
+
+  1. `DB/web_data/task_model.json`          compact `winner_kmh_slim` & `goal_share_slim` trees + OOF metrics
+  2. `DB/web_data/tasks/<site_id>.json`     per-site task cards (`M5_slim_blend` OOF preds + `slim` features)
+  3. `DB/models/task_v2/api_bundle.json`    compact trees for task, thermal sub-models, pilot goal & stopped + QMs
+  4. `DB/models/task_v2/pilot_fields.parquet` anonymous pre-task numeric pilot vectors keyed only by `task_key`
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from pta import lgb_compact as LC  # noqa: E402
+import task_model_v2 as TM2  # noqa: E402
+
+
+def _load_compact_models(models_dir: Path, meta: dict[str, Any]) -> dict[str, dict[str, Any] | None]:
+    """Load compact nested-array trees from `compact_slim.json` or LightGBM `.txt` files."""
+    pre_path = models_dir / "compact_slim.json"
+    pre = json.loads(pre_path.read_text(encoding="utf-8")) if pre_path.exists() else {}
+
+    specs: list[tuple[str, str, list[str] | None, bool]] = [
+        ("winner_kmh_slim", "winner_kmh_slim.txt", meta.get("slim_task_features"), False),
+        ("goal_share_slim", "goal_share_slim.txt", meta.get("slim_task_features"), False),
+        ("sub_core60_slim", "sub_core60_slim.txt", meta.get("sub_core60_features"), False),
+        ("sub_ceiling_slim", "sub_ceiling_slim.txt", meta.get("sub_ceiling_features"), False),
+        ("sub_climb_prob_slim", "sub_climb_prob_slim.txt", meta.get("sub_climb_features"), True),
+        ("pilot_goal_slim", "pilot_goal_slim.txt", meta.get("slim_pilot_features"), True),
+        ("stopped", "stopped.txt", meta.get("stopped_features"), True),
+    ]
+    out: dict[str, dict[str, Any] | None] = {}
+    for key, fname, feats, sig in specs:
+        txt_p = models_dir / fname
+        if txt_p.exists():
+            out[key] = LC.compact_from_txt(txt_p, feats=feats, sigmoid=sig)
+        elif pre.get(key) is not None:
+            out[key] = pre[key]
+        else:
+            out[key] = None
+    if out["winner_kmh_slim"] is None or out["goal_share_slim"] is None:
+        raise FileNotFoundError(f"Missing slim task models in {models_dir}; run scripts/task_model_v2.py first.")
+    return out
+
+
+def _web_metrics_format(v2_metrics: dict[str, Any]) -> dict[str, Any]:
+    """Convert `models/task_v2/metrics.json` into the schema expected by `web/src/scripts/tasks.ts`."""
+    splits = v2_metrics.get("splits") or {}
+    web_m: dict[str, Any] = {}
+    for label in ("new competition", "new site"):
+        stages = (splits.get(label) or {}).get("stages") or {}
+        base = stages.get("M0_baseline_strict") or stages.get("M0_baseline") or {}
+        best = stages.get("M5_slim_blend") or stages.get("M4_slim") or {}
+        if base and best:
+            web_m[f"winner_kmh|{label}"] = {
+                "without weather": {
+                    "mae": float(base.get("winner_kmh_mae", 0.0)),
+                    "time_mae_min": float(base.get("winner_time_mae_min", 0.0)),
+                    "within_15_min": float(base.get("within_15_min", 0.0)),
+                    "within_30_min": float(base.get("within_30_min", 0.0)),
+                },
+                "with weather": {
+                    "mae": float(best.get("winner_kmh_mae", 0.0)),
+                    "time_mae_min": float(best.get("winner_time_mae_min", 0.0)),
+                    "within_15_min": float(best.get("within_15_min", 0.0)),
+                    "within_30_min": float(best.get("within_30_min", 0.0)),
+                },
+            }
+            web_m[f"goal_share|{label}"] = {
+                "without weather": {
+                    "mae": round(float(base.get("goal_share_mae_pts", 0.0)) / 100.0, 5),
+                    "within_10_points": float(base.get("within_10_pts", 0.0)),
+                },
+                "with weather": {
+                    "mae": round(float(best.get("goal_share_mae_pts", 0.0)) / 100.0, 5),
+                    "within_10_points": float(best.get("within_10_pts", 0.0)),
+                },
+            }
+    return web_m
+
+
+def export_all(
+    db: Path,
+    v2_dir: Path | None = None,
+    cal_path: Path | None = None,
+    web_dir: Path | None = None,
+) -> dict[str, Any]:
+    v2 = v2_dir or (db / "models" / "task_v2")
+    models_dir = v2 / "models"
+    cal_file = cal_path or (db / "models" / "forecast_multivar_eval" / "task_v2" / "hourly_forecast_calibration.json")
+    web = web_dir or (db / "web_data")
+    (web / "tasks").mkdir(parents=True, exist_ok=True)
+
+    meta = json.loads((models_dir / "meta.json").read_text(encoding="utf-8"))
+    v2_metrics = json.loads((v2 / "metrics.json").read_text(encoding="utf-8"))
+    compact = _load_compact_models(models_dir, meta)
+    slim_feats: list[str] = list(compact["winner_kmh_slim"]["features"])
+
+    # 1. Base tasks + slim features + OOF predictions
+    t_base = TM2.build_base_task_table(db)
+    feat_slim_p = v2 / "features_task_slim.parquet"
+    feat_full_p = v2 / "features_task.parquet"
+    feat_df = pd.read_parquet(feat_slim_p if feat_slim_p.exists() else feat_full_p)
+    keep_f = ["task_key"] + [c for c in slim_feats if c in feat_df.columns and c not in t_base.columns]
+    t = t_base.merge(feat_df[keep_f], on="task_key", how="left")
+    for c in slim_feats:
+        if c not in t.columns:
+            t[c] = np.nan
+
+    preds = pd.read_parquet(v2 / "predictions.parquet")
+    pred_kmh_col = "M5_slim_blend_kmh_ev" if "M5_slim_blend_kmh_ev" in preds else "M4_slim_kmh_ev"
+    pred_goal_col = "M5_slim_blend_goal_ev" if "M5_slim_blend_goal_ev" in preds else "M4_slim_goal_ev"
+
+    if "M0_baseline_strict_kmh_ev" in preds and "M0_baseline_strict_goal_ev" in preds:
+        preds["base_kmh"] = preds["M0_baseline_strict_kmh_ev"]
+        preds["base_goal"] = preds["M0_baseline_strict_goal_ev"]
+    else:
+        base_cols = [f for f in TM2.STRICT_BASE_FEATURES if f in t_base and t_base[f].notna().any()]
+        bk, bg = TM2._cv_task_only(t_base, base_cols, "event_key", n_splits=5, seed=7)
+        b_df = pd.DataFrame({"task_key": t_base["task_key"].to_numpy(), "base_kmh": bk, "base_goal": bg})
+        preds = preds.merge(b_df, on="task_key", how="left")
+
+    p_keep = preds[["task_key", pred_kmh_col, pred_goal_col, "base_kmh", "base_goal"]].rename(
+        columns={pred_kmh_col: "pred_winner_kmh", pred_goal_col: "pred_goal_share"}
+    )
+    w = t.merge(p_keep, on="task_key", how="left")
+
+    events = pd.read_parquet(db / "events.parquet", columns=["event_key", "name"]).rename(columns={"name": "competition"})
+    tk = pd.read_parquet(db / "tasks.parquet", columns=["task_key", "name"]).rename(columns={"name": "task"})
+    w = w.merge(events, on="event_key", how="left").merge(tk, on="task_key", how="left")
+
+    routes: dict[str, list[list[Any]]] = {}
+    if (db / "turnpoints.parquet").exists():
+        tp = pd.read_parquet(db / "turnpoints.parquet", columns=["task_key", "seq", "lat", "lon", "radius_m", "type"])
+        tp = tp[tp["task_key"].isin(w["task_key"])].dropna(subset=["lat", "lon"]).sort_values(["task_key", "seq"])
+        routes = {
+            str(k): [
+                [
+                    round(float(r.lat), 5),
+                    round(float(r.lon), 5),
+                    int(r.radius_m) if pd.notna(r.radius_m) else 0,
+                    str(r.type or ""),
+                ]
+                for r in g.itertuples(index=False)
+            ]
+            for k, g in tp.groupby("task_key")
+        }
+
+    # 2. Write web_data/task_model.json & web_data/tasks/<site_id>.json
+    web_metrics = _web_metrics_format(v2_metrics)
+    web_model_payload = {
+        "version": "v2_slim",
+        "targets": {
+            "winner_kmh": compact["winner_kmh_slim"],
+            "goal_share": compact["goal_share_slim"],
+        },
+        "metrics": web_metrics,
+    }
+    (web / "task_model.json").write_text(
+        json.dumps(web_model_payload, separators=(",", ":")), encoding="utf-8"
+    )
+
+    n_sites = 0
+    for site_id, g in w.groupby("site_id"):
+        g = g.sort_values("date", ascending=False)
+        rows = []
+        for r in g.itertuples(index=False):
+            x_vals = [
+                None if pd.isna(getattr(r, f)) else round(float(getattr(r, f)), 4)
+                for f in slim_feats
+            ]
+            rows.append({
+                "key": r.task_key,
+                "date": str(r.date)[:10],
+                "competition": r.competition,
+                "task": r.task,
+                "km": round(float(r.ss_km), 1) if pd.notna(r.ss_km) else None,
+                "pilots": int(r.launched),
+                "winner_h": None if pd.isna(r.winner_h) else round(float(r.winner_h), 3),
+                "goal": round(float(r.goal_share), 3) if pd.notna(r.goal_share) else 0.0,
+                "pred_kmh": None if pd.isna(r.pred_winner_kmh) else round(float(r.pred_winner_kmh), 2),
+                "pred_goal": None if pd.isna(r.pred_goal_share) else round(float(r.pred_goal_share), 3),
+                "base_kmh": None if pd.isna(r.base_kmh) else round(float(r.base_kmh), 2),
+                "base_goal": None if pd.isna(r.base_goal) else round(float(r.base_goal), 3),
+                "route": routes.get(str(r.task_key), []),
+                "x": x_vals,
+            })
+        (web / "tasks" / f"{site_id}.json").write_text(
+            json.dumps({"version": "v2_slim", "features": slim_feats, "tasks": rows}, separators=(",", ":"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        n_sites += 1
+
+    # 3. Write anonymous pre-task pilot fields table (strictly zero pilot_key / result_id / names)
+    pilot_df = TM2.build_pilot_table(db, t_base)
+    n_pilot_rows = 0
+    pilot_parquet = v2 / "pilot_fields.parquet"
+    if len(pilot_df):
+        keep_anon = ["task_key"] + [c for c in LC.PILOT_ANON_COLS if c in pilot_df.columns]
+        anon = pilot_df[keep_anon].copy()
+        for c in anon.columns:
+            if c not in ("task_key", "glider_class"):
+                anon[c] = anon[c].astype(np.float32)
+        anon.to_parquet(pilot_parquet, index=False)
+        n_pilot_rows = len(anon)
+
+    # 4. Write API bundle (`DB/models/task_v2/api_bundle.json`) including hourly forecast calibration QMs
+    cal_models: dict[str, Any] = {}
+    rec_qm_mode = "hourly_qm"
+    rec_qm_apply = False
+    if cal_file.exists():
+        cal_raw = json.loads(cal_file.read_text(encoding="utf-8"))
+        cal_models = cal_raw.get("models") or {}
+        rec_qm_mode = str(cal_raw.get("recommended_qm_mode") or "hourly_qm")
+        rec_qm_apply = bool(cal_raw.get("recommended_apply", True))
+
+    blend_meta = meta.get("blend_weights") or {}
+    w_slim_goal = float(blend_meta.get("blend_weight_slim_goal_task", 0.5))
+
+    api_bundle = {
+        "version": "v2_slim",
+        "slim_task_features": slim_feats,
+        "models": {
+            "winner_kmh": compact["winner_kmh_slim"],
+            "goal_share": compact["goal_share_slim"],
+            "sub_core60": compact["sub_core60_slim"],
+            "sub_ceiling": compact["sub_ceiling_slim"],
+            "sub_climb_prob": compact["sub_climb_prob_slim"],
+            "pilot_goal": compact["pilot_goal_slim"],
+            "stopped": compact["stopped"],
+        },
+        "pilot_goal_calibration": meta.get("slim_pilot_goal_calibration"),
+        "blend_weight_slim_goal_task": w_slim_goal,
+        "forecast_calibration": {
+            "recommended_qm_mode": rec_qm_mode,
+            "recommended_apply": rec_qm_apply,
+            "models": cal_models,
+        },
+    }
+    bundle_path = v2 / "api_bundle.json"
+    bundle_path.write_text(json.dumps(api_bundle, separators=(",", ":")), encoding="utf-8")
+
+    summary = {
+        "sites_exported": n_sites,
+        "tasks_exported": int(len(w)),
+        "pilot_rows_exported": n_pilot_rows,
+        "qm_models_loaded": sorted(cal_models.keys()),
+        "web_model_mb": round((web / "task_model.json").stat().st_size / 1e6, 2),
+        "api_bundle_mb": round(bundle_path.stat().st_size / 1e6, 2),
+        "pilot_fields_mb": round(pilot_parquet.stat().st_size / 1e6, 2) if pilot_parquet.exists() else 0.0,
+    }
+    print(
+        f"Exported v2_slim -> web_data ({n_sites} sites, {len(w):,} tasks, task_model.json={summary['web_model_mb']:.2f} MB) "
+        f"& api_bundle.json={summary['api_bundle_mb']:.2f} MB (QM models={len(cal_models)}, "
+        f"pilot_fields={summary['pilot_fields_mb']:.2f} MB)",
+        flush=True,
+    )
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("db", type=Path, help="database folder")
+    parser.add_argument("--v2-dir", type=Path, help="Task v2 folder (default DB/models/task_v2)")
+    parser.add_argument("--cal", type=Path, help="hourly_forecast_calibration.json path")
+    parser.add_argument("--web", type=Path, help="web_data output folder (default DB/web_data)")
+    args = parser.parse_args()
+    export_all(args.db, v2_dir=args.v2_dir, cal_path=args.cal, web_dir=args.web)
+
+
+if __name__ == "__main__":
+    main()

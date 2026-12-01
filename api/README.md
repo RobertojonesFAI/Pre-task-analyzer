@@ -2,14 +2,16 @@
 
 A small FastAPI service that evaluates a task drawn on the web page with either:
 
-- **Past competition day (ERA5):** same day, same pilots, a new route and start time, reading ERA5
-  along the route exactly as `scripts/task_model.py` does for training.
+- **Past competition day (ERA5):** same day, same pilots, a new route and start time, reading 1 h
+  ERA5 along the route + 1 km DEM cells through `v2_slim` (`M5_slim_blend`: regularized thermal
+  sub-models + MacCready kinematics + anonymous `pilot_goal_slim` blend + auxiliary `P(stopped)`).
 - **Live weather forecast (Open-Meteo):** future dates (today through +6 days) using one or more
   forecast models (`ecmwf_ifs`, `ecmwf_aifs`, `gfs`, `icon`, `gem`, plus regional models where
-  covered: `rrfs`, `hrdps`, `icon_d2`, `icon_eu`, `arome`), fetched in parallel per model with only
-  the variables each model publishes, returning each model's prediction and a median/mean blend with
-  min–max range (`api/forecast.py`, 1 h per-chip cache). Pilots and ratings are taken from the
-  selected past competition day as a template.
+  covered: `rrfs`, `hrdps`, `icon_d2`, `icon_eu`, `arome`), fetched in parallel across 5 pressure
+  levels (`925..500 hPa`) + surface, calibrated with chip-hour quantile maps (`hourly_qm`), and
+  combined into a mean/median multi-model blend with min–max range (`api/forecast.py`, 1 h per-chip
+  cache). Anonymous pre-task pilot vectors are taken from the selected past competition day as a
+  template.
 
 The web page works without it (the task planner still imports and exports tasks); with it, the
 planner predicts the tasks set on it.
@@ -42,9 +44,10 @@ $src = "G:\My Drive\IGCS\database"
 robocopy "$src\weather" C:\pta\database\weather era5_single.parquet era5_levels.parquet era5_extra.parquet era5_static.parquet
 robocopy "$src" C:\pta\database cells.parquet
 robocopy "$src\web_data" C:\pta\database\web_data /E
+robocopy "$src\models\task_v2" C:\pta\database\models\task_v2 api_bundle.json pilot_fields.parquet
 ```
 
-Copy them again after notebooks 07–13 change them.
+Copy them again after notebooks 07–17 (including Section 7 `export_task_v2_web.py`) change them. If `models\task_v2\api_bundle.json` is not yet copied, `api/app.py` falls back automatically to legacy `v1` (`web_data\task_model.json`).
 
 ## 2. Run it
 

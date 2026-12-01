@@ -294,6 +294,8 @@ def _hhmm(s: Any) -> float:
 
 def task_windows(t: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
     """UTC start and end timestamps of each task's flying window (matching task_model.windows)."""
+    if "start_utc" in t.columns and "end_utc" in t.columns and t["start_utc"].notna().all() and t["end_utc"].notna().all():
+        return pd.to_datetime(t["start_utc"]), pd.to_datetime(t["end_utc"])
     off = t["utc_offset_h"].astype(float).where(t["utc_offset_h"].notna(), (t["lon"] / 15.0).round())
     start_l = t["start_time"].map(_hhmm)
     end_l = t["deadline"].map(_hhmm)
@@ -407,15 +409,23 @@ def align_levels_hourly(
     """
     keys = need_chip_time[["chip_id", "time"]].drop_duplicates().reset_index(drop=True)
     keys["time"] = pd.to_datetime(keys["time"]).astype("datetime64[ns]")
-    if levels_df is None or not len(levels_df):
+    if levels_df is None or not len(levels_df) or not len(keys):
         return keys, 0.0
 
-    lv = levels_df.copy()
+    req_chips = set(keys["chip_id"].unique())
+    lv_sub_raw = levels_df[levels_df["chip_id"].isin(req_chips)]
+    if not len(lv_sub_raw):
+        return keys, 0.0
+    lv = lv_sub_raw.copy()
     if "time" not in lv and "time3" in lv:
         lv = lv.rename(columns={"time3": "time"})
+    elif "time" in lv and "time3" in lv:
+        lv = lv.drop(columns=["time3"])
     lv["time"] = pd.to_datetime(lv["time"]).astype("datetime64[ns]")
+    t_pad = pd.Timedelta(hours=float(max_gap_h) + 1.0)
+    lv = lv[(lv["time"] >= keys["time"].min() - t_pad) & (lv["time"] <= keys["time"].max() + t_pad)]
     val_cols = [c for c in lv.columns if c not in ("chip_id", "time")]
-    if not val_cols:
+    if not val_cols or not len(lv):
         return keys, 0.0
     lv = lv.drop_duplicates(["chip_id", "time"], keep="last")
 
@@ -687,13 +697,20 @@ def _enrich_chip_hours(
     """Attach single, 1 h aligned levels, extra, static, and derived columns to unique `(chip_id, time)`."""
     ct = chip_times[["chip_id", "time"]].drop_duplicates().reset_index(drop=True)
     ct["time"] = pd.to_datetime(ct["time"]).astype("datetime64[ns]")
+    if not len(ct):
+        return ct, 0.0
+    req_chips = set(ct["chip_id"].unique())
+    t_min, t_max = ct["time"].min(), ct["time"].max()
 
     s = tables.get("single")
     if s is not None and len(s):
         scols = ["chip_id", "time"] + [c for c in SINGLE_COLS if c in s]
-        s2 = s[scols].copy()
-        s2["time"] = pd.to_datetime(s2["time"]).astype("datetime64[ns]")
-        ct = ct.merge(s2.drop_duplicates(["chip_id", "time"], keep="last"), on=["chip_id", "time"], how="left")
+        s_filt = s.loc[s["chip_id"].isin(req_chips), scols]
+        if len(s_filt):
+            s2 = s_filt.copy()
+            s2["time"] = pd.to_datetime(s2["time"]).astype("datetime64[ns]")
+            s2 = s2[(s2["time"] >= t_min) & (s2["time"] <= t_max)]
+            ct = ct.merge(s2.drop_duplicates(["chip_id", "time"], keep="last"), on=["chip_id", "time"], how="left")
 
     lv_aligned, native_1h_share = align_levels_hourly(ct, tables.get("levels"))
     lv_val_cols = [c for c in lv_aligned.columns if c not in ("chip_id", "time")]
@@ -703,9 +720,12 @@ def _enrich_chip_hours(
     ex = tables.get("extra")
     if ex is not None and len(ex):
         ecols = ["chip_id", "time"] + [c for c in EXTRA_COLS if c in ex]
-        e2 = ex[ecols].copy()
-        e2["time"] = pd.to_datetime(e2["time"]).astype("datetime64[ns]")
-        ct = ct.merge(e2.drop_duplicates(["chip_id", "time"], keep="last"), on=["chip_id", "time"], how="left")
+        e_filt = ex.loc[ex["chip_id"].isin(req_chips), ecols]
+        if len(e_filt):
+            e2 = e_filt.copy()
+            e2["time"] = pd.to_datetime(e2["time"]).astype("datetime64[ns]")
+            e2 = e2[(e2["time"] >= t_min) & (e2["time"] <= t_max)]
+            ct = ct.merge(e2.drop_duplicates(["chip_id", "time"], keep="last"), on=["chip_id", "time"], how="left")
 
     st = tables.get("static")
     if st is not None and len(st) and "ground_m" in st:
@@ -949,10 +969,16 @@ def extract_hourly_route_features(
     if s_tbl is not None and len(s_tbl) and "rain_mmh" in s_tbl:
         prev = slot_grid[["task_key", "chip_id", "time"]].copy()
         prev["time"] = prev["time"] - pd.Timedelta(days=1)
-        sr = s_tbl[["chip_id", "time", "rain_mmh"]].copy()
-        sr["time"] = pd.to_datetime(sr["time"]).astype("datetime64[ns]")
-        rp = prev.merge(sr.drop_duplicates(["chip_id", "time"], keep="last"), on=["chip_id", "time"], how="left")
-        cols["rain_day_before_mm"] = _re(rp.groupby("task_key")["rain_mmh"].sum(min_count=1))
+        prev_chips = set(prev["chip_id"].unique())
+        sr_filt = s_tbl.loc[s_tbl["chip_id"].isin(prev_chips), ["chip_id", "time", "rain_mmh"]]
+        if len(sr_filt):
+            sr = sr_filt.copy()
+            sr["time"] = pd.to_datetime(sr["time"]).astype("datetime64[ns]")
+            sr = sr[(sr["time"] >= prev["time"].min()) & (sr["time"] <= prev["time"].max())]
+            rp = prev.merge(sr.drop_duplicates(["chip_id", "time"], keep="last"), on=["chip_id", "time"], how="left")
+            cols["rain_day_before_mm"] = _re(rp.groupby("task_key")["rain_mmh"].sum(min_count=1))
+        else:
+            cols["rain_day_before_mm"] = np.nan
     else:
         cols["rain_day_before_mm"] = np.nan
 
@@ -1034,7 +1060,9 @@ def extract_hourly_route_features(
 
         if cells_df is not None and len(cells_df):
             c_keep = ["cell_id"] + [c for c in TERRAIN_CELL_COLS if c in cells_df] + sun_cols
-            p = p.merge(cells_df[c_keep].drop_duplicates("cell_id"), on="cell_id", how="left")
+            req_cells = set(p["cell_id"].unique())
+            c_sub = cells_df.loc[cells_df["cell_id"].isin(req_cells), c_keep]
+            p = p.merge(c_sub.drop_duplicates("cell_id"), on="cell_id", how="left")
             if "elev_mean" in p:
                 p["cell_usable_m"] = p["eff_top_asl"] - p["elev_mean"]
             if "facing_east" in p and "facing_north" in p:

@@ -5,17 +5,17 @@ import { mountPlanner, planFrom } from "./planner";
 
 // A tree is a leaf value or [feature, threshold, missing goes left (1/0), left, right]
 type Tree = number | [number, number, number, Tree, Tree];
-type Model = { features: string[]; trees: Tree[] };
+type Model = { features: string[]; trees: Tree[]; bias?: number; sigmoid?: boolean };
 type Metrics = Record<string, Record<string, { mae: number; time_mae_min?: number; within_15_min?: number;
   within_30_min?: number; within_10_points?: number }>>;
-type TaskModel = { targets: { winner_kmh: Model; goal_share: Model }; metrics: Metrics };
+type TaskModel = { version?: string; targets: { winner_kmh: Model; goal_share: Model }; metrics: Metrics };
 type Task = {
   key: string; date: string; competition: string | null; task: string | null; km: number | null; pilots: number;
   winner_h: number | null; goal: number; pred_kmh: number | null; pred_goal: number | null;
   base_kmh: number | null; base_goal: number | null; x: (number | null)[];
   route?: [number, number, number, string][];   // lat, lon, cylinder radius (m), type
 };
-type SiteTasks = { features: string[]; tasks: Task[] };
+type SiteTasks = { version?: string; features: string[]; tasks: Task[] };
 
 let model: TaskModel | null = null;
 
@@ -47,9 +47,9 @@ function evalTree(node: Tree, x: (number | null)[]): number {
 }
 
 export function predict(m: Model, x: (number | null)[]): number {
-  let s = 0;
+  let s = m.bias ?? 0;
   for (const t of m.trees) s += evalTree(t, x);
-  return s;
+  return m.sigmoid ? 1 / (1 + Math.exp(-Math.max(-60, Math.min(60, s)))) : s;
 }
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
@@ -61,20 +61,26 @@ const hm = (h: number | null) => {
 const pct = (v: number | null) => (v == null || !Number.isFinite(v) ? "–" : `${Math.round(v * 100)}%`);
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
-// the weather of the day shown on a task card: feature, label, unit, decimals
-const WEATHER: [string, string, string, number][] = [
+// the weather of the day shown on a task card: candidate feature key(s) (v2_slim first, v1 fallback), label, unit, decimals
+const WEATHER: [string | string[], string, string, number][] = [
   ["blh_mean", "Boundary layer", "m", 0],
-  ["usable_m", "Usable height over the route", "m", 0],
-  ["cloud_base_above_m", "Cloud base over the route", "m", 0],
+  [["usable_lead_mean", "usable_mean", "usable_m"], "Usable height over the route", "m", 0],
+  [["cloud_base_above_mean", "cloud_base_above_m"], "Cloud base over the route", "m", 0],
+  ["pred_core60_lead_mean", "Predicted thermal climb (core60)", "m/s", 1],
   ["sensible_heat_wm2", "Heat from the ground", "W/m²", 0],
-  ["sunshine_wm2", "Sunshine", "W/m²", 0],
-  ["cloud_total", "Cloud cover", "%", 0],
-  ["cape", "CAPE", "J/kg", 0],
+  [["sunshine_mean", "sunshine_wm2"], "Sunshine", "W/m²", 0],
+  [["cloud_total_mean", "cloud_total"], "Cloud cover", "%", 0],
+  [["cape_mean", "cape"], "CAPE", "J/kg", 0],
+  ["wind_flt_mean", "Wind at flight height", "m/s", 1],
   ["wind_700", "Wind at 700 hPa (~3,000 m)", "m/s", 1],
+  ["tail_lead_mean", "Tailwind along the route", "m/s", 1],
   ["tailwind_700", "Tailwind along the route", "m/s", 1],
+  ["cross_lead_mean", "Crosswind along the route", "m/s", 1],
   ["crosswind_700", "Crosswind along the route", "m/s", 1],
-  ["lapse_850_700", "Lapse rate 850–700 hPa", "°C/km", 1],
-  ["rain_mm", "Rain during the task", "mm", 1],
+  ["gust10_max_h", "Peak surface gusts", "m/s", 1],
+  [["lapse_850_700_mean", "lapse_850_700"], "Lapse rate 850–700 hPa", "°C/km", 1],
+  [["rain_total_mm", "rain_mm"], "Rain during the task", "mm", 1],
+  ["route_relief_5km_mean", "Terrain relief (5 km)", "m", 0],
 ];
 
 export function modelSummary(m: TaskModel): string {
@@ -129,10 +135,19 @@ export async function renderTasks(site: SiteRef, box: HTMLElement, plannerBox: H
     const kmIdx = at("ss_km"), startIdx = at("start_solar_h");
     const km0 = t.km ?? (kmIdx >= 0 ? (t.x[kmIdx] as number) : null);
     const start0 = startIdx >= 0 ? (t.x[startIdx] as number | null) : null;
-    const weather = WEATHER.filter(([k]) => at(k) >= 0 && t.x[at(k)] != null).map(([k, label, unit, d]) => {
-      let v = t.x[at(k)] as number;
-      if (unit === "%") v *= 100;
-      return `<div><dt>${label}</dt><dd>${v.toFixed(d)} <span class="u">${unit}</span></dd></div>`;
+    const pickVal = (keys: string | string[]): number | null => {
+      const ks = Array.isArray(keys) ? keys : [keys];
+      for (const k of ks) {
+        const idx = at(k);
+        if (idx >= 0 && t.x[idx] != null) return t.x[idx] as number;
+      }
+      return null;
+    };
+    const weather = WEATHER.flatMap(([keys, label, unit, d]) => {
+      const raw = pickVal(keys);
+      if (raw == null) return [];
+      const v = unit === "%" ? raw * 100 : raw;
+      return [`<div><dt>${label}</dt><dd>${v.toFixed(d)} <span class="u">${unit}</span></dd></div>`];
     }).join("");
     box.innerHTML = `<button class="back" id="t-back">← Tasks</button>
       <h3 class="task-title">${esc(t.competition || "")}</h3>
@@ -172,7 +187,7 @@ export async function renderTasks(site: SiteRef, box: HTMLElement, plannerBox: H
       const km = Number(rKm.value), st = Number(rStart.value);
       if (kmIdx >= 0 && km0 != null && rKm.value !== kmSet) x[kmIdx] = km;
       if (startIdx >= 0 && start0 != null && rStart.value !== startSet) x[startIdx] = st;
-      const kmh = (t.pred_kmh ?? kmh0) * (predict(m.targets.winner_kmh, x) / kmh0);
+      const kmh = (t.pred_kmh ?? kmh0) * (predict(m.targets.winner_kmh, x) / Math.max(kmh0, 1));
       const goal = clamp01((t.pred_goal ?? goal0) + predict(m.targets.goal_share, x) - goal0);
       box.querySelector("#w-km")!.textContent = km0 == null ? "–" : `${km} km`;
       box.querySelector("#w-start")!.textContent = start0 == null ? "–" : hm(st).replace("–", "");

@@ -12,7 +12,6 @@ from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
-from scipy import ndimage
 
 from pta import grid
 
@@ -120,6 +119,8 @@ def _blocks(a, n=PX_PER_CELL):
 
 def chip_cells(chip, dem):
     """Terrain features of the 25 x 25 cells of one chip, as a dict of 1-D arrays (one per cell)."""
+    from scipy import ndimage
+
     s, n, w, e = chip_window(chip)
     z, lat, lon = dem.window(s, n, w, e)
     nodata = np.isnan(z)

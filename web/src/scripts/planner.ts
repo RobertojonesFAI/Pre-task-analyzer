@@ -72,7 +72,7 @@ let fcMinDate = "";
 let fcMaxDate = "";
 let fcModels: ForecastModelInfo[] = FALLBACK_MODELS;
 let fcChoice = "blend";                // "blend" or a model id
-let fcBlendKind: BlendKind = "median";
+let fcBlendKind: BlendKind = "mean";
 let fcIncluded = new Set<string>();
 let lastForecast: Prediction | null = null;
 
@@ -317,7 +317,7 @@ export function mountPlanner(box: HTMLElement, c: PlanContext) {
   utc = Math.round(c.site.lon / 15);
   wxMode = "forecast";
   fcChoice = "blend";
-  fcBlendKind = "median";
+  fcBlendKind = "mean";
   fcModels = FALLBACK_MODELS;
   fcIncluded = new Set(FALLBACK_MODELS.map((m) => m.id));
   lastForecast = null;
@@ -540,8 +540,8 @@ function expand() {
       <div class="fc-blend-row" id="p-blend-bar">
         <span>Blend</span>
         <div class="seg seg-2 seg-sm" role="radiogroup" aria-label="Blend method">
-          <button type="button" role="radio" data-blend="median" aria-checked="true" class="on">Median</button>
-          <button type="button" role="radio" data-blend="mean" aria-checked="false">Mean</button>
+          <button type="button" role="radio" data-blend="mean" aria-checked="true" class="on">Mean</button>
+          <button type="button" role="radio" data-blend="median" aria-checked="false">Median</button>
         </div>
       </div>
     </div>
@@ -895,17 +895,33 @@ function windShort(v: number | null | undefined): string {
   return `${sign}${Math.abs(v).toFixed(1)}`;
 }
 
+function modelTail(w: Record<string, number | null> | undefined): number | null {
+  if (!w) return null;
+  return w.tail_lead_mean ?? w.tailwind_700 ?? null;
+}
+
+function modelWind(w: Record<string, number | null> | undefined): number | null {
+  if (!w) return null;
+  return w.wind_flt_mean ?? w.wind_700 ?? null;
+}
+
 function weatherTooltip(m: ModelPrediction): string {
   const w = m.weather || {};
+  const tw = modelTail(w);
+  const ws = modelWind(w);
+  const isFlt = w.tail_lead_mean != null || w.wind_flt_mean != null;
   const parts = [
-    `${m.name} (${m.resolution_km} km)`,
+    `${m.name} (${m.resolution_km} km${m.qm_applied ? ", QM" : ""})`,
     w.blh_mean != null ? `BLH ${Math.round(w.blh_mean)} m (${m.blh_source})` : null,
     w.usable_m != null ? `usable ${Math.round(w.usable_m)} m` : null,
-    w.tailwind_700 != null ? `700 hPa ${w.tailwind_700 >= 0 ? "tail" : "head"} ${Math.abs(w.tailwind_700).toFixed(1)} m/s` : null,
-    w.wind_700 != null ? `wind700 ${w.wind_700.toFixed(1)} m/s` : null,
+    w.pred_core60_lead_mean != null ? `climb ~${w.pred_core60_lead_mean.toFixed(1)} m/s` : null,
+    tw != null ? `${isFlt ? "flight" : "700 hPa"} ${tw >= 0 ? "tail" : "head"} ${Math.abs(tw).toFixed(1)} m/s` : null,
+    ws != null ? `wind ${ws.toFixed(1)} m/s` : null,
+    w.gust10_max_h != null ? `gusts ${w.gust10_max_h.toFixed(1)} m/s` : null,
     w.cloud_total != null ? `clouds ${Math.round(w.cloud_total * 100)}%` : null,
     w.cape != null ? `CAPE ${Math.round(w.cape)}` : null,
     w.rain_mm != null && w.rain_mm >= 0.1 ? `rain ${w.rain_mm.toFixed(1)} mm` : null,
+    m.stopped_prob != null ? `stop risk ${pct(m.stopped_prob)}` : null,
   ].filter(Boolean);
   return parts.join(" · ");
 }
@@ -923,8 +939,10 @@ function renderForecastResult() {
   const agg = fcBlendKind === "mean" ? meanOf : medianOf;
   const hours = active.map((m) => m.winner_h).filter((v): v is number => v != null && Number.isFinite(v));
   const goals = active.map((m) => m.goal_share);
+  const stops = active.map((m) => m.stopped_prob).filter((v): v is number => v != null && Number.isFinite(v));
   const headH = hours.length ? agg(hours) : null;
   const headGoal = agg(goals);
+  const headStop = stops.length ? agg(stops) : null;
   const minH = hours.length ? Math.min(...hours) : null;
   const maxH = hours.length ? Math.max(...hours) : null;
   const minG = Math.min(...goals);
@@ -947,12 +965,16 @@ function renderForecastResult() {
     ? `Blend (${fcBlendKind === "median" ? "median" : "mean"} of ${active.length} ${active.length === 1 ? "model" : "models"})`
     : `${active[0].name} (${active[0].resolution_km} km)`;
 
+  const hasFlightWind = active.some((m) => m.weather?.tail_lead_mean != null);
+  const anyQm = all.some((m) => m.qm_applied);
   const blhVals = active.map((m) => m.weather?.blh_mean).filter((v): v is number => v != null);
-  const twVals = active.map((m) => m.weather?.tailwind_700).filter((v): v is number => v != null);
+  const twVals = active.map((m) => modelTail(m.weather)).filter((v): v is number => v != null);
+  const c60Vals = active.map((m) => m.weather?.pred_core60_lead_mean).filter((v): v is number => v != null);
   const cldVals = active.map((m) => m.weather?.cloud_total).filter((v): v is number => v != null);
   const rainVals = active.map((m) => m.weather?.rain_mm).filter((v): v is number => v != null);
   const medBlh = blhVals.length ? Math.round(agg(blhVals)) : null;
   const medTw = twVals.length ? agg(twVals) : null;
+  const medC60 = c60Vals.length ? agg(c60Vals) : null;
   const medCld = cldVals.length ? Math.round(agg(cldVals) * 100) : null;
   const medRain = rainVals.length ? agg(rainVals) : null;
   const chips = active[0].weather?.route_chips;
@@ -972,7 +994,7 @@ function renderForecastResult() {
       </td>
       <td class="num">${hm(m.winner_h)}</td>
       <td class="num">${pct(m.goal_share)}</td>
-      <td class="num wx-col">${blhStr} · ${windShort(w.tailwind_700)}${rainTag}</td>
+      <td class="num wx-col">${blhStr} · ${windShort(modelTail(w))}${rainTag}</td>
     </tr>`;
   }).join("");
 
@@ -980,20 +1002,25 @@ function renderForecastResult() {
     ? `<p class="hint">Not included: ${esc(lastForecast.skipped.map((s) => `${s.id} (${s.reason})`).join(", "))}.</p>`
     : "";
 
+  const parcelNote = hasParcel ? "~BLH estimated from the model's 925–600 hPa temperature profile. " : "";
+  const windNote = hasFlightWind
+    ? `Tail is flight-altitude tailwind (+) / headwind (−) in m/s${anyQm ? ", quantile-mapped to ERA5" : ""}.`
+    : "W700 is tailwind (+) / headwind (−) at 700 hPa in m/s.";
+
   out.innerHTML = `<div class="whatif-out">
       <div><span class="lbl">Winner's time</span><b>${hm(headH)}</b>${timeRangeHtml}</div>
       <div><span class="lbl">In goal</span><b>${pct(headGoal)}</b>${goalRangeHtml}</div>
     </div>
     <p class="hint"><b>${esc(label)}</b> for ${esc(lastForecast.date ?? fcDate)} · pilots from ${esc(day.date)}.
       ${lastForecast.ss_km} km speed section · BLH ${medBlh == null ? "–" : `${medBlh} m`} ·
-      ${medTw == null ? "–" : `${medTw >= 0 ? "tailwind" : "headwind"} ${Math.abs(medTw).toFixed(1)} m/s`} at 700 hPa ·
-      ${medCld == null ? "–" : `clouds ${medCld}%`}${medRain != null && medRain >= 0.2 ? ` · rain ${medRain.toFixed(1)} mm` : ""} ·
+      ${medTw == null ? "–" : `${medTw >= 0 ? "tailwind" : "headwind"} ${Math.abs(medTw).toFixed(1)} m/s`} ${hasFlightWind ? "at flight height" : "at 700 hPa"}${medC60 != null ? ` · climb ~${medC60.toFixed(1)} m/s` : ""} ·
+      ${medCld == null ? "–" : `clouds ${medCld}%`}${medRain != null && medRain >= 0.2 ? ` · rain ${medRain.toFixed(1)} mm` : ""}${headStop != null ? ` · stop risk ${pct(headStop)}` : ""} ·
       ${chips ?? "–"} weather cells.</p>
     <table class="fc-table">
-      <thead><tr><th>Model</th><th class="num">Time</th><th class="num">Goal</th><th class="num">BLH · W700</th></tr></thead>
+      <thead><tr><th>Model</th><th class="num">Time</th><th class="num">Goal</th><th class="num">${hasFlightWind ? "BLH · Tail" : "BLH · W700"}</th></tr></thead>
       <tbody>${rowsHtml}</tbody>
     </table>
-    ${hasParcel ? `<p class="hint">~BLH estimated from the model's 925–600 hPa temperature profile. W700 is tailwind (+) / headwind (−) in m/s.</p>` : `<p class="hint">W700 is tailwind (+) / headwind (−) at 700 hPa in m/s.</p>`}
+    <p class="hint">${parcelNote}${windNote}</p>
     ${skippedHtml}`;
 
   out.querySelectorAll<HTMLInputElement>("input[data-inc]").forEach((cb) => {
@@ -1089,12 +1116,14 @@ async function runPredict() {
     });
     if (!el) return;
     const w = j.weather || {};
+    const tw = modelTail(w);
+    const isFlt = w.tail_lead_mean != null;
     const asSet = t.pred_kmh && t.km ? t.km / t.pred_kmh : null;
     out.innerHTML = `<div class="whatif-out"><div><span class="lbl">Winner's time</span><b>${hm(j.winner_h)}</b></div>
         <div><span class="lbl">In goal</span><b>${pct(j.goal_share)}</b></div></div>
       <p class="hint">With the weather and pilots of ${esc(t.date)}. For that day's task as it was set the model predicted ${hm(asSet)} and ${pct(t.pred_goal)}.
         ${j.ss_km} km speed section · boundary layer ${w.blh_mean == null ? "–" : Math.round(w.blh_mean)} m ·
-        ${w.tailwind_700 == null ? "–" : `${w.tailwind_700 >= 0 ? "tailwind" : "headwind"} ${Math.abs(w.tailwind_700).toFixed(1)} m/s`} at 700 hPa ·
+        ${tw == null ? "–" : `${tw >= 0 ? "tailwind" : "headwind"} ${Math.abs(tw).toFixed(1)} m/s`} ${isFlt ? "at flight height" : "at 700 hPa"}${w.pred_core60_lead_mean != null ? ` · climb ~${w.pred_core60_lead_mean.toFixed(1)} m/s` : ""}${j.stopped_prob != null ? ` · stop risk ${pct(j.stopped_prob)}` : ""} ·
         ${w.route_chips ?? "–"} weather cells along the route.</p>`;
   } catch (e) {
     if (el) out.innerHTML = `<p class="hint">The prediction failed: ${esc(String((e as Error).message || e))}</p>`;
