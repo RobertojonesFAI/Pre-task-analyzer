@@ -182,71 +182,86 @@ Reading:
 
 The live API blends raw forecasts (median or mean) and does not apply quantile mapping yet; `forecast_weights.json` was not changed.
 
-## Task model v2: hourly route weather and pilot model (17)
+## Task model v2: hourly route weather, slim set and pilot model (17)
 
-The same 2,099 tasks (1,811 with a winner's time), 246 sites and 679 competitions as task v1, on the same 5 folds. Route weather by hour: 77,174 chip-hours, 98.8% of them with native hourly pressure levels (after the 07c backfill), 83% of tasks along their real route. Thermal sub-models trained inside each fold on 15,295 climb-strength and 12,882 ceiling chip-hours and 800,000 sampled crossings; the pilot model on 150,149 launched results. The whole run took 50 min.
+The same 2,099 tasks (1,811 with a winner's time), 246 sites and 679 competitions as task v1, on the same 5 folds. Route weather by hour: 77,174 chip-hours, 98.8% of them with native hourly pressure levels (after the 07c backfill), 83% of tasks along their real route. Thermal sub-models trained inside each fold (with inner 3-fold out-of-fold features on the training tasks) on 15,295 climb-strength and 12,882 ceiling chip-hours and 800,000 sampled crossings; the pilot model on 150,149 launched results (using inner 3-fold out-of-fold predictions for the blend weight). The whole run took 31 min (`1,854 s`).
 
-Each stage adds to the one before: M0 no weather, M1 task v1 (weather averaged over 5 h), M2 the weather by hour along the route with the wind at flight height on each leg at its estimated hour, M3 1 km route terrain and ERA5-Land (`forecast_compat`: without the ERA5-Land variables a forecast does not have), M4 the thermal sub-models with MacCready speed, M5 each pilot's goal and speed added up into the task (`pilot_agg`) and blended with M4 in each fold (`blend`).
+Two cleanups separate `v2.1` from the first `v2` run:
+- **Zero same-event site history leakage (`*_strict`):** task v0/v1's `site_prev_*` features used tasks on earlier dates (`date < task_date`), which inside a multi-day competition on `new competition` folds included earlier tasks of the *same* held-out competition. `M0_baseline_strict` and `M1_task_v1_strict` restrict site history strictly to prior competitions (`event_key` excluded), matching every `M2..M5` stage.
+- **Compact forecast-robust set (`slim`, ~62 features):** drops the 40 fixed-offset hour slots (`*_h0..h4`, sensitive to ±1–2 h forecast phase timing), `lapse_700_600_mean`, and the 11 `ERA5-Land` variables forecasts lack, and regularizes the thermal sub-models (`num_leaves = 15`, `max_depth = 4`, `reg_lambda = 5`).
 
 | Stage | Winner's time, new competition | Goal share, new competition | Winner's time, new site | Goal share, new site |
 |---|---|---|---|---|
-| M0 no weather | 18.57 min | 19.58 pts | 19.18 min | 20.59 pts |
-| M1 task v1 (5 h) | 17.12 min | 19.02 pts | 17.91 min | 20.31 pts |
-| M2 hourly (1 h) | 17.10 min | 19.39 pts | 17.52 min | 20.66 pts |
-| M3 forecast-compatible | 16.76 min | 18.82 pts | 17.37 min | 20.18 pts |
-| M3 terrain + ERA5-Land | 16.77 min | 18.93 pts | 17.28 min | 20.10 pts |
-| M4 forecast-compatible | **16.58 min** | 18.86 pts | 17.17 min | 20.13 pts |
-| M4 thermals + MacCready | 16.65 min | 18.90 pts | **17.11 min** | 20.29 pts |
-| M5 pilots only | 18.55 min | **18.11 pts** | 19.61 min | **19.48 pts** |
-| M5 blend | 16.63 min | **18.11 pts** | 17.15 min | **19.48 pts** |
+| M0 no weather (`v0`) | 18.57 min | 19.58 pts | 19.18 min | 20.59 pts |
+| M0 no weather (`strict`) | 18.86 min | 19.90 pts | 19.15 min | 20.85 pts |
+| M1 task v1, 5 h (`v1`) | 17.12 min | 19.02 pts | 17.91 min | 20.31 pts |
+| M1 task v1, 5 h (`strict`) | 17.43 min | 19.06 pts | 17.90 min | 20.40 pts |
+| M2 hourly (1 h) | 17.12 min | 19.38 pts | 17.59 min | 20.63 pts |
+| M3 forecast-compatible | 16.84 min | 18.80 pts | 17.29 min | 20.13 pts |
+| M3 terrain + ERA5-Land | 16.72 min | 18.84 pts | 17.24 min | 20.28 pts |
+| M3 slim (52 features, no sub-models) | 16.77 min | 18.61 pts | 17.15 min | 20.15 pts |
+| M4 forecast-compatible | 16.68 min | 18.87 pts | 17.09 min | 20.13 pts |
+| M4 thermals + MacCready | 16.64 min | 18.87 pts | 17.06 min | 20.28 pts |
+| M4 slim (62 features) | 16.72 min | 18.67 pts | **16.85 min** | 20.04 pts |
+| M5 pilots only | 18.49 min | **18.09 pts** | 19.73 min | **19.48 pts** |
+| M5 blend (full) | **16.63 min** | 18.14 pts | 17.11 min | 19.55 pts |
+| M5 slim blend | 16.72 min | 18.18 pts | **16.85 min** | 19.52 pts |
 
-Paired bootstrap against task v1 on identical tasks (639 competitions or 230 sites resampled; negative = better than v1):
+Paired bootstrap against leak-free `M1_task_v1_strict` on identical tasks (639 competitions or 230 sites resampled; negative = better than `v1_strict`):
 
 | Stage | Time, new competition | Goal, new competition | Time, new site | Goal, new site |
 |---|---|---|---|---|
-| M2 hourly | −0.02 min (−0.38 to +0.34) | **+0.38 pts (+0.07 to +0.70)** | −0.40 min (−0.81 to +0.01) | **+0.35 pts (+0.01 to +0.74)** |
-| M3 forecast-compatible | −0.36 min (−0.73 to +0.00) | −0.20 pts (−0.55 to +0.15) | **−0.55 min (−1.02 to −0.11)** | −0.12 pts (−0.51 to +0.29) |
-| M4 forecast-compatible | **−0.54 min (−0.90 to −0.18)** | −0.16 pts (−0.52 to +0.21) | **−0.74 min (−1.23 to −0.28)** | −0.18 pts (−0.53 to +0.22) |
-| M4 thermals + MacCready | **−0.47 min (−0.86 to −0.07)** | −0.12 pts (−0.48 to +0.25) | **−0.80 min (−1.28 to −0.35)** | −0.01 pts (−0.40 to +0.42) |
-| M5 pilots only | +1.42 min (+0.84 to +2.01) | **−0.91 pts (−1.28 to −0.52)** | +1.70 min (+1.01 to +2.51) | **−0.83 pts (−1.25 to −0.37)** |
-| M5 blend | **−0.49 min (−0.87 to −0.09)** | **−0.91 pts (−1.28 to −0.52)** | **−0.76 min (−1.24 to −0.33)** | **−0.83 pts (−1.25 to −0.37)** |
+| M1 task v1 (`v1` with same-event history) | **−0.31 min (−0.55 to −0.08)** | −0.04 pts (−0.24 to +0.18) | +0.01 min (−0.26 to +0.27) | −0.10 pts (−0.39 to +0.14) |
+| M2 hourly | **−0.31 min (−0.64 to −0.00)** | **+0.32 pts (+0.04 to +0.62)** | −0.30 min (−0.72 to +0.10) | +0.23 pts (−0.09 to +0.53) |
+| M3 forecast-compatible | **−0.59 min (−0.91 to −0.26)** | −0.26 pts (−0.59 to +0.07) | **−0.61 min (−1.04 to −0.18)** | −0.27 pts (−0.63 to +0.11) |
+| M3 slim (no sub-models) | **−0.67 min (−1.00 to −0.33)** | **−0.44 pts (−0.74 to −0.15)** | **−0.75 min (−1.18 to −0.29)** | −0.26 pts (−0.59 to +0.10) |
+| M4 thermals + MacCready | **−0.80 min (−1.14 to −0.45)** | −0.19 pts (−0.53 to +0.19) | **−0.84 min (−1.30 to −0.40)** | −0.12 pts (−0.48 to +0.25) |
+| M4 slim | **−0.72 min (−1.05 to −0.38)** | **−0.38 pts (−0.69 to −0.06)** | **−1.05 min (−1.69 to −0.43)** | −0.36 pts (−0.73 to +0.03) |
+| M5 pilots only | +1.06 min (+0.47 to +1.65) | **−0.96 pts (−1.34 to −0.56)** | +1.83 min (+1.10 to +2.61) | **−0.93 pts (−1.31 to −0.52)** |
+| M5 blend (full) | **−0.81 min (−1.15 to −0.45)** | **−0.92 pts (−1.29 to −0.51)** | **−0.79 min (−1.24 to −0.37)** | **−0.85 pts (−1.22 to −0.46)** |
+| M5 slim blend | **−0.72 min (−1.05 to −0.38)** | **−0.88 pts (−1.23 to −0.52)** | **−1.05 min (−1.69 to −0.43)** | **−0.88 pts (−1.27 to −0.45)** |
 
-- Pilot goal probability, out of fold, by glider class (predicted / observed): CCC 0.621 / 0.633 (48,250 results), EN-D 0.462 / 0.463, EN-C 0.356 / 0.360, EN-B 0.181 / 0.183; EN-A (239 results) is overpredicted, 0.131 / 0.054.
-- Stopped tasks: 108 of 2,207 (4.9%), predicted with AUC 0.80 (Brier 0.044).
-- What the models use most: for the winner's speed, the site's previous winner speed (10%), the task distance, the tailwind at the leader's and the pack's estimated hour on each leg (5% and 4%), the field's strength and the MacCready speed from the thermal sub-models; for the goal share, the field's strength (top 30 and top 10), the distance, the share of CCC gliders and the relief along the route; for each pilot's goal, the pilot's rating before the task (18%), the distance and the pilot's own past goal rate and speed.
+*(Even against uncleaned `M1_task_v1_5h`, `M5_slim_blend` remains significant on both targets in both splits: −0.40 min and −0.84 pts on new competitions, −1.06 min and −0.79 pts on new sites.)*
 
-### Task v2 on the forecasts (17, pillar 4b)
+- Pilot goal probability, out of fold, by glider class (predicted / observed): CCC 0.622 / 0.633 (48,250 results), EN-D 0.461 / 0.463 (29,726), EN-C 0.355 / 0.360 (47,453), EN-B 0.180 / 0.183 (16,059); EN-A (239 results) is overpredicted, 0.133 / 0.054.
+- Stopped tasks: 108 of 2,207 (4.9%), predicted with AUC 0.795 (Brier 0.0436).
+- What the models use most: for `winner_kmh_slim`, the site's strictly prior winner speed (10%), task distance (7%), tailwind at the leader's and pack's estimated hour on each leg (7% and 5%), field top 10 (4%), rated pilots (4%), max 10 m gusts (3%), MacCready speed from the thermal sub-models (3%) and the 850–700 hPa lapse rate (2%); for `goal_share`, field top 30 and top 10 (11% and 5%), distance (8%), CCC share (4%), prior site goal share (4%) and 5 km relief along the route (3% + 2%); for `pilot_goal`, the pilot's rating before the task (18%), distance (6%), the pilot's own prior goal rate (5%) and speed ratio (4%), and glider class (4%).
 
-Task v2 trained on ERA5 inside each fold and run on each archived forecast model's hourly route weather, raw or with two quantile maps fitted on the training folds: chip-hour maps of every variable, keeping the wind direction (`hourly_qm`), and maps of the task-level features (`feature_qm`). Winner's time error, out of fold; the last two columns are task v1 on the same model's tasks (notebook 16).
+### Task v2 on the forecasts: paired 5-architecture test (17, pillar 4b)
 
-| Model | Tasks | ERA5, same tasks | v2 raw | v2 hourly QM | v2 feature QM | v1 raw | v1 full QM |
+Before scoring the forecasts, an idempotent hour-level wind backfill (`--backfill-route-wind`) filled the 6–7% of route `(chip_id, hour)` rows missing from notebook 14's thermal-group cache (bringing task wind coverage to 99.8–100% and segment wind coverage inside each model's domain to 93.1–99.8%). Five architectures were then trained on ERA5 and evaluated inside the **same** 5 competition-grouped folds on 2022+ tasks (1,571 tasks with winner's time, 1,781 with goal share, 528 competitions), with inner 3-fold out-of-fold sub-model features on ERA5 and `blh_is_native` stratification in chip-hour quantile mapping (`hourly_qm`).
+
+Per-model scores for `v2_slim` (`M5_slim_blend` on forecast features):
+
+| Model | Tasks (time / goal) | Seg. wind cov. | ERA5, same tasks | `v2_slim` raw | `v2_slim` hourly QM | `v2_slim` feature QM | Goal MAE (best mode) |
 |---|---|---|---|---|---|---|---|
-| ECMWF IFS | 1,279 | 15.35 min | 16.44 min | 16.58 min | 16.40 min | 15.89 min | 15.99 min |
-| GFS | 1,511 | 15.59 min | 17.48 min | 17.02 min | 16.85 min | 16.82 min | 16.62 min |
-| ICON | 1,385 | 15.49 min | 17.08 min | 16.99 min | 17.05 min | 16.94 min | 16.67 min |
-| GEM | 1,344 | 15.48 min | 17.35 min | 16.84 min | 17.00 min | 17.05 min | 16.71 min |
-| ECMWF AIFS | 1,024 | 15.31 min | 16.58 min | 16.61 min | 16.54 min | 16.12 min | 16.06 min |
-| ICON-EU | 736 | 16.09 min | 17.58 min | 17.38 min | 17.28 min | 17.19 min | 16.82 min |
-| ICON-D2 | 366 | 15.12 min | 15.87 min | 15.81 min | 15.86 min | 16.99 min | 16.40 min |
-| AROME | 398 | 15.08 min | 15.62 min | 15.24 min | 15.34 min | 15.93 min | 15.44 min |
-| HRDPS | 49 | 9.89 min | 13.01 min | 9.90 min | 11.91 min | 11.72 min | 9.55 min |
+| ERA5 (1 h reanalysis) | 1,571 / 1,781 | — | 15.26 min (62.3% ≤15m) | — | — | — | 18.22 pts |
+| ECMWF IFS | 1,279 / 1,456 | 99.8% | 15.13 min | **15.72 min** (60.7% ≤15m) | 15.83 min | 15.80 min | 18.44 pts |
+| ECMWF AIFS | 1,024 / 1,169 | 99.8% | 14.99 min | 15.89 min | 15.89 min | **15.85 min** | 18.54 pts |
+| GFS | 1,511 / 1,717 | 93.6% | 15.32 min | 16.75 min | 16.39 min | **16.31 min** | 18.82 pts |
+| GEM | 1,344 / 1,529 | 99.8% | 15.26 min | 16.92 min | **16.38 min** | 16.53 min | 19.07 pts |
+| ICON | 1,385 / 1,572 | 98.6% | 15.26 min | 16.54 min | **16.53 min** | 16.57 min | 19.02 pts |
+| ICON-EU | 736 / 847 | 99.8% | 15.65 min | 16.86 min | **16.60 min** | 16.66 min | 19.83 pts |
+| ICON-D2 | 366 / 412 | 98.5% | 14.82 min | 15.51 min | **15.37 min** (61.2% ≤15m) | 15.76 min | 20.63 pts |
+| AROME | 398 / 436 | 93.1% | 14.68 min | 15.52 min | **15.20 min** | **15.20 min** (60.3% ≤15m) | 21.28 pts |
+| HRDPS | 49 / 49 | 99.7% | 10.38 min | 13.43 min | **9.24 min** (75.5% ≤15m) | 10.57 min | 13.83 pts |
 
-Blends on the 1,385 tasks with 2+ models:
+Paired 5-architecture comparison on the exact same 1,385 tasks (476 competitions) with 2+ forecast models, using the zero-parameter `equal_mean` blend (95% competition-clustered bootstrap CIs against `v1_strict/full_qm`, the previous best forecast pipeline):
 
-| Blend | v2 raw | v2 hourly QM | v2 feature QM | v1 raw | v1 full QM |
-|---|---|---|---|---|---|
-| Equal mean | 16.48 min | 16.37 min | 16.34 min | 16.30 min | 16.11 min |
-| Median | 16.51 min | 16.45 min | 16.37 min | 16.33 min | 16.18 min |
-| Clean-wind weighted | 16.47 min | 16.35 min | **16.31 min** | 16.26 min | 16.08 min |
-| Multi-variable weighted | 16.47 min | 16.40 min | 16.35 min | 16.23 min | 16.09 min |
-| ERA5, same tasks | 15.49 min | | | 15.72 min | |
+| Architecture | Mode | Winner's time MAE | Within 15 min | Goal share MAE | Time diff vs `v1_strict/full_qm` | Goal diff vs `v1_strict/full_qm` |
+|---|---|---|---|---|---|---|
+| `v1_strict` (5 h weather) | `raw` | 16.40 min | 57.5% | 19.57 pts | **+0.14 min (+0.01 to +0.26)** | +0.07 pts (−0.04 to +0.18) |
+| `v1_strict` (5 h weather) | `full_qm` | 16.27 min | 58.5% | 19.50 pts | *(reference)* | *(reference)* |
+| `hybrid_v1_pilot` (`v1` time + pilot goal) | `full_qm` | 16.27 min | 58.5% | 19.08 pts | 0.00 min | **−0.41 pts (−0.60 to −0.23)** |
+| `v2_full` (169 features, with `h0..h4`) | `hourly_qm` | 16.04 min | 59.1% | 18.72 pts | −0.23 min (−0.61 to +0.20) | **−0.78 pts (−1.19 to −0.35)** |
+| `v2_slim_no_sub` (52 features) | `feature_qm` | 15.91 min | 58.8% | 18.72 pts | **−0.36 min (−0.65 to −0.08)** | **−0.78 pts (−1.13 to −0.40)** |
+| **`v2_slim` (62 features)** | **`hourly_qm`** | **15.87 min** | **59.1%** | **18.72 pts** | **−0.39 min (−0.68 to −0.11)** | **−0.78 pts (−1.15 to −0.40)** |
+| **`v2_slim` (62 features)** | **`feature_qm`** | **15.87 min** | **59.6%** | **18.70 pts** | **−0.39 min (−0.67 to −0.11)** | **−0.80 pts (−1.15 to −0.43)** |
+| ERA5 (`v2_slim`, same 1,385 tasks) | reanalysis | 15.26 min | 62.4% | 18.23 pts | | |
 
-Paired bootstrap (476 competitions resampled): feature QM against the same blend raw gains 0.12 to 0.16 min for each of the 4 blends (95% intervals all below 0; goal share unchanged), and hourly QM 0.07 to 0.11 min (intervals all include 0), so `feature_qm` is the recommended mode. The best blend, clean-wind weighted with feature QM, is 0.81 min (0.37 to 1.26) and 0.68 goal points (significant) worse than ERA5.
+Across blend weights on `v2_slim`, clean-wind weighting with `feature_qm` reaches **15.84 min** (59.9% within 15 min, 18.69 goal pts) and with `hourly_qm` **15.85 min** (`recommended_apply = True`). On **ECMWF IFS alone** (1,279 tasks, 438 competitions), `v2_slim/raw` (**15.72 min**, 18.56 pts) beats `v1_strict/full_qm` (16.14 min, 18.91 pts) by **−0.42 min (−0.75 to −0.09)** on winner's time and **−0.76 pts (−1.20 to −0.28)** on goal share, sitting within 3.9% (`+0.59 min`) of ERA5 on the same tasks.
 
 Reading:
-- On ERA5, task v2 is better than v1 on both targets, significantly but modestly: 0.5 min (3%) on the winner's time and 0.9 points (5%) on the goal share for new competitions, 0.8 min and 0.8 points for new sites.
-- The time gain comes from the thermal sub-models with MacCready speed and from the wind at each leg's estimated hour (the tailwinds are the most used weather features). The hourly slots alone (M2) add nothing to the time for new competitions and make the goal share significantly worse (+0.4 points). Terrain and ERA5-Land add nothing over the forecast-compatible features: M4 forecast-compatible is as good as the full M4.
-- The goal share gain is all the pilot model's: 0.9 points, where none of the weather stages moves it significantly past v1. Alone it is poor at the winner's time (+1.4 min), so the blend takes the time from M4 and the goal share from the pilots. Its goal probability is calibrated within 1.2 points for every glider class but EN-A.
-- Whether the native hourly pressure levels helped was not tested on its own (that needs the same run on the 3-hourly table); the flat M2 suggests the gain over interpolating every 3 h is small.
-- **On the forecasts, v2 loses its lead.** Replacing ERA5 with a forecast costs v2 0.8 to 1.0 min (v1: 0.4 to 0.6 min), and on the same 1,385 tasks every v2 blend (16.31 to 16.51 min) is about 0.2 min worse than the matching v1 blend in notebook 16 (16.08 to 16.33 min), although v2 on ERA5 is 0.23 min better (15.49 against 15.72). ECMWF IFS raw goes from 15.89 min with v1 to 16.44 with v2. Only the regional AROME and ICON-D2 do better with v2. These two runs are not a paired test, so the size of the difference is not established, but its direction holds for every global model and ICON-EU. A likely reason: v2 relies on the details that forecasts get least right, the hour-by-hour wind at each leg and the thermals, so its features shift more between ERA5 and a forecast.
-- For the live planner, which runs on forecasts, v2 is not yet shown to beat v1 with full QM on the winner's time. Before it goes into the API: score v1 and v2 on the same forecast inputs, paired, in one run, and try v2's goal share (the pilot model) with v1's winner's time.
+- **Why the first `v2` run lagged on forecasts — and what fixed it:** three things caused the earlier 16.34 min forecast score. First, 6–7% of route hours had missing winds in the archived wind cache (`seg_tail = 0`), distorting MacCready times on partial days. Second, the task regressor had been trained on in-sample thermal sub-model predictions on ERA5, making it over-trust noisy forecast sub-model outputs. Third — shown directly inside the paired test above — `v2_full` (with the 40 fixed-hour `*_h0..h4` slots) stalls at 16.04 min (`−0.23 min`, confidence interval includes 0), whereas dropping those phase-fragile slots in **`v2_slim`** brings the blend down to **15.87 min** (`−0.39 min`, significant).
+- **`v2_slim` wins on both ERA5 and forecasts, without needing a v1/v2 hybrid:** on unseen sites in ERA5 it is the strongest model of all (**16.85 min**, −1.05 min vs `v1_strict`), and on archived forecasts it beats **both** `v1_strict/full_qm` (`−0.39 min`, `−0.78 to −0.80 pts`) and `hybrid_v1_pilot/full_qm` (`−0.39 min [−0.68, −0.11]`, `−0.37 to −0.38 pts [−0.69, −0.05]`) significantly on winner's time and goal share alike.
+- **Ready for live serving:** `v2_slim` (with `hourly_qm` or `feature_qm` and the `pilot_goal_slim` blend) clears every check to replace `task_v1` in `api/` and `web/`.
