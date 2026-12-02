@@ -48,7 +48,7 @@ from pta import grid  # noqa: E402
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 CACHE_TTL_S = 3600       # 1 h cache per (chip_id, open-meteo model slug)
-CACHE_MAX_ITEMS = 800
+CACHE_MAX_ITEMS = 2000
 HTTP_TIMEOUT_S = 18
 MAX_FORECAST_DAYS = 7    # today through +6 days (UTC); request 8 days so western tasks crossing 00 UTC stay covered
 FETCH_FORECAST_DAYS = 8

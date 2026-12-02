@@ -60,11 +60,11 @@ flowchart LR
     labels --> task2
     fcw --> task2
     thermal -->|web data| web
-    task -->|task_model.json| web
-    task --> api
-    fcw --> api
+    task2 -->|v2-slim task_model.json| web
+    task2 -->|api_bundle + pilot_fields| api
+    fcw -->|hourly_qm| api
     om -->|live forecast| api
-    web -->|POST /predict| api
+    web -->|POST /predict & /alternatives| api
     db --> stats
 ```
 
@@ -80,11 +80,17 @@ flowchart TB
     terr["pta/terrain.py<br/>DEM, cell terrain, sun on slopes"]
     truthp["pta/igc_truth.py<br/>thermal winds, glide winds, ceilings"]
     rwx["pta/route_weather.py<br/>1 h route weather, flight wind,<br/>MacCready kinematics, hourly QM"]
+    lgbc["pta/lgb_compact.py<br/>pure-NumPy compact tree engine"]
+    rplan["pta/route_planner.py<br/>1 km A* thermal route, leg risk,<br/>alternative task search"]
 
     igc -.->|fixes| flight
     grid --> terr
     grid --> rwx
     terr --> rwx
+    rwx --> lgbc
+    rwx --> rplan
+    lgbc --> rplan
+    terr --> rplan
 
     bf["scripts/build_flights.py"] --> igc
     bf --> flight

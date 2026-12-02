@@ -284,8 +284,13 @@ def predict_sub_features_compact(
     pack_panel: pd.DataFrame,
     task_keys: pd.Index,
     task_window_h: dict[str, float],
-) -> pd.DataFrame:
-    """Pure-NumPy counterpart of `ThermalSubBundle.predict_task_features`."""
+    return_segment_preds: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, dict[str, np.ndarray]]:
+    """Pure-NumPy counterpart of `ThermalSubBundle.predict_task_features`.
+
+    When `return_segment_preds=True`, also returns per-segment NumPy arrays
+    (`c60_lead`, `c60_pack`, `u_lead`, `u_pack`, `p_low_lead`, `p_cruise_lead`) for leg diagnostics.
+    """
     out = pd.DataFrame(index=pd.Index(task_keys, name="task_key"))
 
     def _wmean(df_p: pd.DataFrame, vals: np.ndarray) -> pd.Series:
@@ -337,6 +342,8 @@ def predict_sub_features_compact(
         out["pred_usable_lead_p10"] = s_ul.groupby(lead_panel["task_key"]).quantile(0.10)
         out["pred_usable_pack_min"] = s_up.groupby(pack_panel["task_key"]).min()
 
+    p_low_lead = np.full(len(lead_panel), np.nan, dtype=np.float64)
+    p_cruise_lead = np.full(len(lead_panel), np.nan, dtype=np.float64)
     if climb_mod is not None and len(lead_panel):
         f_clb = climb_mod["features"]
         X_base = _align_panel_matrix(lead_panel, f_clb)
@@ -349,6 +356,10 @@ def predict_sub_features_compact(
             if idx_frac >= 0:
                 Xp[:, idx_frac] = probe_m / np.maximum(u_lead, 100.0)
             probs = eval_compact_batch(climb_mod, Xp)
+            if tag == "low":
+                p_low_lead = probs
+            else:
+                p_cruise_lead = probs
             out[f"pred_p_climb_{tag}_mean"] = _wmean(lead_panel, probs)
             tmp = pd.DataFrame({
                 "task_key": lead_panel["task_key"].to_numpy(),
@@ -378,7 +389,17 @@ def predict_sub_features_compact(
     for c in THERMAL_SUB_FEATURES:
         if c not in out:
             out[c] = np.nan
-    return out[THERMAL_SUB_FEATURES]
+    res_df = out[THERMAL_SUB_FEATURES]
+    if return_segment_preds:
+        return res_df, {
+            "c60_lead": c60_lead,
+            "c60_pack": c60_pack,
+            "u_lead": u_lead,
+            "u_pack": u_pack,
+            "p_low_lead": p_low_lead,
+            "p_cruise_lead": p_cruise_lead,
+        }
+    return res_df
 
 
 def predict_pilot_goal_compact(

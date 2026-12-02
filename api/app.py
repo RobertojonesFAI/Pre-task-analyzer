@@ -42,7 +42,7 @@ if str(ROOT) not in sys.path:
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-from pta import lgb_compact as LC, route_weather as RW  # noqa: E402
+from pta import grid, lgb_compact as LC, route_planner as RP, route_weather as RW  # noqa: E402
 import task_model as TM  # noqa: E402
 from api import forecast as FC  # noqa: E402
 
@@ -170,6 +170,7 @@ def load_from(db_dir: Path | None = None, web_dir: Path | None = None) -> None:
 
     t0 = time.time()
     site_tasks.cache_clear()
+    site_waypoints_file.cache_clear()
     STATE.clear()
     STATE["db"] = DB
     STATE["web"] = WEB
@@ -225,6 +226,22 @@ def site_tasks(site_id: str) -> dict[str, Any]:
     if not p.exists():
         raise HTTPException(404, f"no tasks for site {site_id}")
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=64)
+def site_waypoints_file(site_id: str) -> dict[str, Any] | None:
+    """Load `waypoints/<site_id>.json` from WEB or the local web/public/data fallback if available."""
+    web_root = STATE.get("web", WEB)
+    for p in (
+        web_root / "waypoints" / f"{site_id}.json",
+        ROOT / "web" / "public" / "data" / "waypoints" / f"{site_id}.json",
+    ):
+        if p.exists():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+    return None
 
 
 @app.get("/health")
@@ -293,11 +310,33 @@ class Request(BaseModel):
     site: str
     template: str = Field(description="task_key of the day to re-plan (or pilot-field template in forecast mode)")
     route: list[list[float]] = Field(description="[[lat, lon, radius_m], ...] in order, takeoff first")
+    tp_names: list[str] | None = Field(None, description="optional turnpoint names matching `route`")
+    opt_route: list[list[float]] | None = Field(None, description="optional FAI S7F optimized touchpoints [[lat, lon], ...]")
+    include_astar: bool = Field(True, description="compute admissible 1 km A* thermal route along the task")
     start_solar_h: float | None = None
     window_h: float | None = Field(None, description="task window from start gate to deadline, hours")
     ss_km: float | None = Field(None, description="the route's optimized speed-section distance (S7F), when the page "
                                                   "computed it from the cylinders")
     weather: WeatherSpec | None = None
+
+
+class AlternativesRequest(BaseModel):
+    site: str
+    template: str = Field(description="task_key of the day / pilot-field template")
+    route: list[list[float]] | None = Field(None, description="optional current route [[lat, lon, radius_m], ...]")
+    tp_names: list[str] | None = None
+    start_solar_h: float | None = None
+    window_h: float | None = None
+    weather: WeatherSpec | None = None
+    goal_min: float = Field(0.40, ge=0.05, le=0.95)
+    goal_max: float = Field(0.70, ge=0.05, le=0.98)
+    target_winner_h: float | None = Field(None, gt=0.4, le=8.0)
+    shape: Literal["any", "out_and_return", "triangle", "downwind"] = "any"
+    keep_takeoff: bool = True
+    keep_goal: bool = False
+    max_km: float = Field(150.0, ge=15.0, le=260.0)
+    n_alternatives: int = Field(3, ge=1, le=5)
+    waypoints: list[list[Any]] | None = Field(None, description="optional [[name, lat, lon, alt_m], ...] from client")
 
 
 def route_km(pts):
@@ -489,8 +528,13 @@ def _score_route_v2(
     end_utc: pd.Timestamp,
     tables_slice: dict[str, pd.DataFrame | None],
     seg_df: pd.DataFrame | None = None,
-) -> tuple[float, float, float | None, pd.Series, pd.Series]:
-    """Evaluate `v2_slim` (`winner_kmh`, `goal_share` + `pilot_goal_slim` blend, `stopped_prob`) on one route."""
+    return_details: bool = False,
+) -> tuple[Any, ...]:
+    """Evaluate `v2_slim` (`winner_kmh`, `goal_share` + `pilot_goal_slim` blend, `stopped_prob`) on one route.
+
+    When `return_details=True`, appends a dict holding `lead_panel`, `pack_panel`, `seg_preds`,
+    and `mc_pack_margin_h` so leg diagnostics reuse the exact sub-model outputs with zero recomputation.
+    """
     if seg_df is None:
         seg_df = RW.sample_route_segments([p[0] for p in pts], [p[1] for p in pts])
         seg_df.insert(0, "task_key", "new")
@@ -512,13 +556,20 @@ def _score_route_v2(
     wx_row = wx_df.loc["new"] if "new" in wx_df.index else pd.Series(dtype=float)
 
     models = v2["models"]
-    sub_df = LC.predict_sub_features_compact(
+    lead_panel = diag.get("lead_panel", pd.DataFrame())
+    pack_panel = diag.get("pack_panel", pd.DataFrame())
+    sub_res = LC.predict_sub_features_compact(
         models,
-        diag.get("lead_panel", pd.DataFrame()),
-        diag.get("pack_panel", pd.DataFrame()),
+        lead_panel,
+        pack_panel,
         pd.Index(["new"], name="task_key"),
         diag.get("task_window_h", {"new": max(0.5, (end_utc - start_utc).total_seconds() / 3600.0)}),
+        return_segment_preds=return_details,
     )
+    if return_details:
+        sub_df, seg_preds = sub_res
+    else:
+        sub_df, seg_preds = sub_res, {}
     sub_row = sub_df.loc["new"] if "new" in sub_df.index else pd.Series(dtype=float)
 
     merged: dict[str, float | None] = dict(base_row)
@@ -556,7 +607,30 @@ def _score_route_v2(
         x_stop = [merged.get(f) for f in m_stop["features"]]
         stopped_prob = min(1.0, max(0.0, float(LC.eval_compact_one(m_stop, x_stop))))
 
+    if return_details:
+        pack_margin = sub_row.get("mc_sub_margin_pack_h")
+        if pack_margin is None or pd.isna(pack_margin):
+            pack_margin = wx_row.get("mc_rad_margin_pack_h")
+        details = {
+            "lead_panel": lead_panel,
+            "pack_panel": pack_panel,
+            "seg_preds": seg_preds,
+            "mc_pack_margin_h": None if (pack_margin is None or pd.isna(pack_margin)) else float(pack_margin),
+        }
+        return kmh, goal, stopped_prob, wx_row, sub_row, details
     return kmh, goal, stopped_prob, wx_row, sub_row
+
+
+def _cells_slicer_global(cell_ids: set[int]) -> pd.DataFrame | None:
+    return _slice_sorted_int(STATE["tables"].get("cells"), "cell_id", cell_ids)
+
+
+def _corridor_era5_tables(pts: list[list[float]]) -> dict[str, pd.DataFrame | None]:
+    """Slice ERA5 tables across the route bounding box padded by 0.25 deg so A* sees corridor weather."""
+    lats = [p[0] for p in pts]
+    lons = [p[1] for p in pts]
+    chips = grid.chips_in_box(min(lats) - 0.25, max(lats) + 0.25, min(lons) - 0.25, max(lons) + 0.25)
+    return _slice_tables(STATE["tables"], chips)
 
 
 # ── Multi-Model Blend Helpers ────────────────────────────────────────────────
@@ -666,13 +740,16 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
 
     v2 = STATE.get("v2")
     model_results = []
+    calibrated_tables: list[dict[str, pd.DataFrame | None]] = []
+    single_model_details: dict[str, Any] | None = None
+    seg_fc: pd.DataFrame | None = None
 
     if v2 is not None:
-        seg = RW.sample_route_segments([p[0] for p in pts], [p[1] for p in pts])
-        seg.insert(0, "task_key", "new")
-        seg["has_route"] = True
-        chip_ids = sorted({int(c) for c in seg["chip_id"].unique()})
-        cell_ids = sorted({int(c) for c in seg["cell_id"].unique()})
+        seg_fc = RW.sample_route_segments([p[0] for p in pts], [p[1] for p in pts])
+        seg_fc.insert(0, "task_key", "new")
+        seg_fc["has_route"] = True
+        chip_ids = sorted({int(c) for c in seg_fc["chip_id"].unique()})
+        cell_ids = sorted({int(c) for c in seg_fc["cell_id"].unique()})
         base_slice = _slice_tables(STATE["tables"], chip_ids, cell_ids)
 
         cal_cfg = v2.get("forecast_calibration") or {}
@@ -688,6 +765,7 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
             chip_ids, requested, target_date, base_slice, parcel_excess_by_model=excess_map,
         )
 
+        need_inline_details = len(requested) == 1
         for mid in requested:
             tbls = tables_by_model.get(mid)
             if tbls is None:
@@ -700,13 +778,23 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
             tbls["cells"] = base_slice.get("cells")
             tbls["land"] = None
 
-            kmh, goal, stop_p, wx_row, sub_row = _score_route_v2(
-                v2, base_row, site, str(task["key"]), pts, ss_km,
-                str(target_date), start, end, tbls, seg_df=seg,
-            )
+            if need_inline_details:
+                kmh, goal, stop_p, wx_row, sub_row, det = _score_route_v2(
+                    v2, base_row, site, str(task["key"]), pts, ss_km,
+                    str(target_date), start, end, tbls, seg_df=seg_fc, return_details=True,
+                )
+            else:
+                kmh, goal, stop_p, wx_row, sub_row = _score_route_v2(
+                    v2, base_row, site, str(task["key"]), pts, ss_km,
+                    str(target_date), start, end, tbls, seg_df=seg_fc,
+                )
+                det = None
             if pd.isna(wx_row.get("t2m_mean")) and pd.isna(wx_row.get("wind_flt_mean")) and pd.isna(wx_row.get("wind100_mean")):
                 skipped.append({"id": mid, "reason": "forecast does not cover task window"})
                 continue
+            calibrated_tables.append(tbls)
+            if det is not None:
+                single_model_details = det
             spec = FC.MODEL_BY_ID[mid]
             model_results.append({
                 "id": mid,
@@ -764,6 +852,30 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
         raise HTTPException(503, f"no forecast models returned data for {target_date}: {reasons}")
 
     blend, wx_med = _blend_predictions(model_results, wx_spec.weights)
+
+    legs_diag: list[dict[str, Any]] = []
+    difficulty: dict[str, Any] | None = None
+    astar_route: dict[str, Any] | None = None
+    if v2 is not None and calibrated_tables and seg_fc is not None:
+        cons_tbls = RP.average_weather_tables(calibrated_tables)
+        if single_model_details is not None and len(calibrated_tables) == 1:
+            det_cons = single_model_details
+        else:
+            _, _, _, _, _, det_cons = _score_route_v2(
+                v2, base_row, site, str(task["key"]), pts, ss_km,
+                str(target_date), start, end, cons_tbls, seg_df=seg_fc, return_details=True,
+            )
+        legs_diag, difficulty = RP.summarize_legs_and_difficulty(
+            det_cons["lead_panel"], det_cons["pack_panel"], det_cons["seg_preds"],
+            pts, blend["mean"]["goal_share"], blend["mean"].get("stopped_prob"),
+            det_cons["mc_pack_margin_h"], tp_names=req.tp_names,
+        )
+        if req.include_astar:
+            astar_route = RP.plan_astar_route(
+                pts, start, end, cons_tbls, v2["models"],
+                opt_route=req.opt_route, cell_slicer=_cells_slicer_global,
+            )
+
     return {
         "source": "forecast",
         "model_version": STATE.get("model_version", "v1"),
@@ -775,6 +887,9 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
         "winner_h": blend["mean"]["winner_h"],
         "goal_share": blend["mean"]["goal_share"],
         "stopped_prob": blend["mean"].get("stopped_prob"),
+        "difficulty": difficulty,
+        "legs": legs_diag,
+        "astar_route": astar_route,
         "weather": wx_med,
         "blend": blend,
         "models": model_results,
@@ -830,9 +945,9 @@ def predict(req: Request):
             cells_all.update(int(c) for c in seg_tpl["cell_id"].unique())
 
         tbls_slice = _slice_tables(STATE["tables"], chips_all, cells_all)
-        kmh_raw, goal_raw, stop_p, wx_row, sub_row = _score_route_v2(
+        kmh_raw, goal_raw, stop_p, wx_row, sub_row, det_new = _score_route_v2(
             v2, base_new, site, str(task["key"]), pts, ss_km,
-            str(task["date"]), start_new, end_new, tbls_slice, seg_df=seg_new,
+            str(task["date"]), start_new, end_new, tbls_slice, seg_df=seg_new, return_details=True,
         )
 
         if seg_tpl is not None and len(seg_tpl):
@@ -855,6 +970,18 @@ def predict(req: Request):
         kmh = max(5.0, pred_k_anchor * kmh_raw / max(kmh_tpl, 1.0))
         goal = min(1.0, max(0.0, pred_g_anchor + goal_raw - goal_tpl))
 
+        legs_diag, difficulty = RP.summarize_legs_and_difficulty(
+            det_new["lead_panel"], det_new["pack_panel"], det_new["seg_preds"],
+            pts, goal, stop_p, det_new["mc_pack_margin_h"], tp_names=req.tp_names,
+        )
+        astar_route = None
+        if req.include_astar:
+            corridor_tbls = _corridor_era5_tables(pts)
+            astar_route = RP.plan_astar_route(
+                pts, start_new, end_new, corridor_tbls, v2["models"],
+                opt_route=req.opt_route, cell_slicer=_cells_slicer_global,
+            )
+
         return {
             "source": "era5",
             "model_version": STATE.get("model_version", "v2_slim"),
@@ -864,6 +991,9 @@ def predict(req: Request):
             "winner_h": round(ss_km / kmh, 3) if kmh > 0 else None,
             "goal_share": round(goal, 3),
             "stopped_prob": round(stop_p, 3) if stop_p is not None else None,
+            "difficulty": difficulty,
+            "legs": legs_diag,
+            "astar_route": astar_route,
             "window_utc": [str(start_new), str(end_new)],
             "weather": _format_weather_v2(wx_row, sub_row),
         }
@@ -887,6 +1017,380 @@ def predict(req: Request):
         "winner_h": round(ss_km / kmh, 3) if kmh > 0 else None,
         "goal_share": round(goal, 3),
         "stopped_prob": None,
+        "difficulty": None,
+        "legs": [],
+        "astar_route": None,
         "window_utc": window_utc,
         "weather": _format_weather_v1(wx),
+    }
+
+
+# ── Committee Alternative Task Generator (`POST /alternatives`) ──────────────
+
+def _load_site_waypoints_and_history(
+    site: dict[str, Any],
+    data: dict[str, Any],
+    req_waypoints: list[list[Any]] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Assemble deduplicated candidate waypoints and historical task definitions for a site."""
+    raw_wps: list[dict[str, Any]] = []
+    hist_tasks: list[dict[str, Any]] = []
+
+    wp_file = site_waypoints_file(str(site["id"]))
+    if wp_file and wp_file.get("waypoints"):
+        wp_list = wp_file["waypoints"]
+        uses = [0] * len(wp_list)
+        goal_uses = [0] * len(wp_list)
+        to_uses = [0] * len(wp_list)
+        for tk, tdef in (wp_file.get("tasks") or {}).items():
+            tps_idx = tdef.get("tps") or []
+            if len(tps_idx) < 2:
+                continue
+            ht_tps = []
+            for pos, item in enumerate(tps_idx):
+                wi, rad, ty = int(item[0]), int(item[1] or 0), str(item[2] or "")
+                if 0 <= wi < len(wp_list):
+                    uses[wi] += 1
+                    if pos == 0:
+                        to_uses[wi] += 1
+                    if pos == len(tps_idx) - 1:
+                        goal_uses[wi] += 1
+                    w = wp_list[wi]
+                    ht_tps.append({
+                        "name": str(w[0]),
+                        "lat": float(w[1]),
+                        "lon": float(w[2]),
+                        "radius_m": rad if rad > 0 else (400 if pos in (0, len(tps_idx) - 1) else 1000),
+                        "type": ty,
+                    })
+            if len(ht_tps) >= 2:
+                mid_name = ht_tps[min(2, len(ht_tps) - 1)]["name"]
+                hist_tasks.append({"title": f"Proven course via {mid_name}", "turnpoints": ht_tps})
+        for i, w in enumerate(wp_list):
+            raw_wps.append({
+                "name": str(w[0]),
+                "lat": float(w[1]),
+                "lon": float(w[2]),
+                "alt": w[3] if len(w) > 3 else None,
+                "uses": max(uses[i], 1),
+                "goal_uses": goal_uses[i],
+                "takeoff_uses": to_uses[i],
+            })
+
+    # Also harvest turnpoints from site_tasks (always available even without waypoints/<site>.json)
+    for t in (data.get("tasks") or [])[:40]:
+        rt = t.get("route") or []
+        if len(rt) < 2:
+            continue
+        ht_tps = []
+        for pos, p in enumerate(rt):
+            la, lo = float(p[0]), float(p[1])
+            rad = int(p[2]) if len(p) > 2 and p[2] else (400 if pos in (0, len(rt) - 1) else 1000)
+            ty = str(p[3]) if len(p) > 3 and p[3] else ("TAKEOFF" if pos == 0 else ("SSS" if pos == 1 else ""))
+            nm = f"TP{pos + 1:02d}"
+            raw_wps.append({
+                "name": nm, "lat": la, "lon": lo, "alt": None,
+                "uses": 2, "goal_uses": 1 if pos == len(rt) - 1 else 0,
+                "takeoff_uses": 1 if pos == 0 else 0,
+            })
+            ht_tps.append({"name": nm, "lat": la, "lon": lo, "radius_m": rad, "type": ty})
+        if not wp_file and len(ht_tps) >= 2:
+            lbl = f"Past task ({str(t.get('date') or '')[:10]})"
+            hist_tasks.append({"title": lbl, "turnpoints": ht_tps})
+
+    # Include client-supplied waypoints (includes custom uploaded .cup/.wpt competition waypoints)
+    if req_waypoints:
+        for w in req_waypoints[:300]:
+            if len(w) < 3:
+                continue
+            raw_wps.append({
+                "name": str(w[0] or "").strip() or "WP",
+                "lat": float(w[1]),
+                "lon": float(w[2]),
+                "alt": w[3] if len(w) > 3 else None,
+                "uses": 3,
+                "goal_uses": 0,
+                "takeoff_uses": 0,
+            })
+
+    pool = RP.normalize_waypoint_pool(site, raw_wps, min_sep_km=1.5, max_radius_km=120.0)
+    return pool, hist_tasks
+
+
+@app.post("/alternatives")
+def suggest_alternatives(req: AlternativesRequest):
+    site = STATE["sites"].get(req.site)
+    if site is None:
+        raise HTTPException(404, "unknown site")
+    v2 = STATE.get("v2")
+    if v2 is None:
+        raise HTTPException(501, "alternative task search requires task model v2_slim")
+
+    data = site_tasks(req.site)
+    task = next((t for t in data["tasks"] if t["key"] == req.template), None)
+    if task is None:
+        raise HTTPException(404, "unknown task for this site")
+
+    goal_min = min(req.goal_min, req.goal_max)
+    goal_max = max(req.goal_min, req.goal_max)
+    is_fc = req.weather is not None and req.weather.source == "forecast"
+    target_date: date_cls | None = None
+    requested_models: list[str] = []
+
+    if is_fc:
+        assert req.weather is not None
+        target_date = _parse_date(req.weather.date)
+        if target_date is None:
+            raise HTTPException(422, "weather.date (YYYY-MM-DD) is required in forecast mode")
+        d_min, d_max = FC.date_bounds()
+        if not (d_min <= target_date <= d_max):
+            raise HTTPException(422, f"forecast date {target_date} is outside {d_min}..{d_max}")
+        avail = FC.available_models(float(site["lat"]), float(site["lon"]), target_date)
+        requested_models = list(dict.fromkeys(req.weather.models)) if req.weather.models else [m["id"] for m in avail if m["available"]]
+        if not requested_models:
+            raise HTTPException(422, "no forecast models selected")
+
+    date_str = str(target_date) if target_date is not None else str(task["date"])
+    cur_route = [p[:3] + [0.0] * (3 - len(p[:3])) for p in req.route] if (req.route and len(req.route) >= 2) else None
+    tpl = [p[:3] for p in (task.get("route") or [])]
+
+    # Resolve flying window & baseline template speed for ERA5 anchoring.
+    at_feat = {f: i for i, f in enumerate(data["features"])}
+    start_solar, window_h, start_utc, end_utc = _resolve_window(
+        list(task["x"]), at_feat, site, date_str, req.start_solar_h, req.window_h,
+    )
+
+    pool, hist_tasks = _load_site_waypoints_and_history(site, data, req.waypoints)
+    if not pool and not cur_route:
+        raise HTTPException(422, "no waypoints available for this site to generate alternatives")
+
+    # Estimate typical site wind vector & task target distance before Stage 1 synthesis.
+    ref_lat = cur_route[0][0] if cur_route else float(site["lat"])
+    ref_lon = cur_route[0][1] if cur_route else float(site["lon"])
+    ref_chip = int(grid.chip_id(ref_lat, ref_lon))
+    candidate_chips_ranked = [ref_chip]
+    for w in pool[:28]:
+        cid = int(grid.chip_id(w["lat"], w["lon"]))
+        if cid not in candidate_chips_ranked:
+            candidate_chips_ranked.append(cid)
+    if cur_route:
+        for p in cur_route:
+            cid = int(grid.chip_id(p[0], p[1]))
+            if cid not in candidate_chips_ranked:
+                candidate_chips_ranked.append(cid)
+
+    # Prepare weather tables once across the candidate site area (capped at 12 chips in Forecast mode).
+    calibrated_by_id: dict[str, dict[str, pd.DataFrame | None]] = {}
+    eval_tbls: dict[str, pd.DataFrame | None]
+
+    if is_fc:
+        assert target_date is not None
+        fc_chips = candidate_chips_ranked[:12]
+        base_slice = _slice_tables(STATE["tables"], fc_chips)
+        cal_cfg = v2.get("forecast_calibration") or {}
+        cal_models = cal_cfg.get("models") or {}
+        apply_qm = bool(cal_cfg.get("recommended_apply", True))
+        excess_map = {
+            mid: float(cfg.get("parcel_excess_c", 1.0))
+            for mid, cfg in cal_models.items()
+            if isinstance(cfg, dict) and cfg.get("parcel_excess_c") is not None
+        }
+        tables_by_model, skipped = FC.fetch_models(
+            fc_chips, requested_models, target_date, base_slice, parcel_excess_by_model=excess_map,
+        )
+        for mid in requested_models:
+            tbls = tables_by_model.get(mid)
+            if tbls is None:
+                continue
+            hqm = ((cal_models.get(mid) or {}).get("hourly_quantile_maps") or {}) if apply_qm else {}
+            if hqm:
+                tbls = RW.apply_hourly_qmaps(tbls, hqm, include_wind=True)
+            calibrated_by_id[mid] = tbls
+        if not calibrated_by_id:
+            reasons = "; ".join(f"{s['id']}: {s['reason']}" for s in skipped) or "no data"
+            raise HTTPException(503, f"no forecast models returned data for {target_date}: {reasons}")
+        eval_tbls = RP.average_weather_tables(list(calibrated_by_id.values()))
+        # Filter pool to chips covered by the fetched forecast box so every candidate has live weather.
+        fc_chip_set = set(fc_chips)
+        pool = [w for w in pool if int(grid.chip_id(w["lat"], w["lon"])) in fc_chip_set]
+    else:
+        eval_tbls = _slice_tables(STATE["tables"], candidate_chips_ranked)
+
+    # Probe site wind at midpoint hour to orient downwind/triangle synthesis.
+    mid_t = (start_utc + pd.Timedelta(hours=0.5 * window_h)).round("h")
+    probe_ct = pd.DataFrame({"chip_id": [ref_chip], "time": [mid_t]})
+    probe_wx, _ = RW._enrich_chip_hours(probe_ct, eval_tbls)
+    u_site = float(probe_wx["u_flt"].iloc[0]) if (len(probe_wx) and pd.notna(probe_wx["u_flt"].iloc[0])) else 0.0
+    v_site = float(probe_wx["v_flt"].iloc[0]) if (len(probe_wx) and pd.notna(probe_wx["v_flt"].iloc[0])) else 0.0
+    typical_kmh = float(task.get("pred_kmh") or 26.0)
+    target_h_est = float(req.target_winner_h) if req.target_winner_h else min(max(window_h * 0.65, 1.5), 2.75)
+    target_km = max(25.0, min(req.max_km * 0.85, typical_kmh * target_h_est))
+
+    # Stage 1: generate up to 20 structurally varied candidates.
+    candidates = RP.generate_candidate_tasks(
+        site, pool, hist_tasks, cur_route, req.tp_names,
+        (u_site, v_site), target_km,
+        max_km=req.max_km, shape=req.shape,
+        keep_takeoff=req.keep_takeoff, keep_goal=req.keep_goal,
+    )
+    if not candidates:
+        return {
+            "source": "forecast" if is_fc else "era5",
+            "model_version": STATE.get("model_version", "v2_slim"),
+            "date": date_str,
+            "target": {"goal_min": goal_min, "goal_max": goal_max, "target_winner_h": req.target_winner_h, "shape": req.shape},
+            "candidates_evaluated": 0,
+            "alternatives": [],
+        }
+
+    # Compute ERA5 template anchor once if in ERA5 mode.
+    kmh_tpl, goal_tpl = 1.0, 0.5
+    pred_k_anchor, pred_g_anchor = 1.0, 0.5
+    if not is_fc:
+        if len(tpl) >= 2:
+            seg_tpl = RW.sample_route_segments([p[0] for p in tpl], [p[1] for p in tpl])
+            seg_tpl.insert(0, "task_key", "new")
+            seg_tpl["has_route"] = True
+            tpl_tbls = _slice_tables(
+                STATE["tables"],
+                set(int(c) for c in seg_tpl["chip_id"].unique()),
+                set(int(c) for c in seg_tpl["cell_id"].unique()),
+            )
+            base_tpl, ss_tpl, _, _, _, st_tpl, en_tpl = _forecast_base_dict(
+                task, data["features"], site, data["tasks"], tpl, None, None, None, tpl, None,
+            )
+            kmh_tpl, goal_tpl, _, _, _ = _score_route_v2(
+                v2, base_tpl, site, str(task["key"]), tpl, ss_tpl,
+                str(task["date"]), st_tpl, en_tpl, tpl_tbls, seg_df=seg_tpl,
+            )
+        else:
+            mk, mg = v2["models"]["winner_kmh"], v2["models"]["goal_share"]
+            row_card = {f: task["x"][i] for i, f in enumerate(data["features"]) if i < len(task["x"])}
+            kmh_tpl = max(5.0, float(LC.eval_compact_one(mk, [row_card.get(f) for f in mk["features"]])))
+            goal_tpl = min(1.0, max(0.0, float(LC.eval_compact_one(mg, [row_card.get(f) for f in mg["features"]]))))
+        pred_k_anchor = float(task["pred_kmh"]) if task.get("pred_kmh") is not None else kmh_tpl
+        pred_g_anchor = float(task["pred_goal"]) if task.get("pred_goal") is not None else goal_tpl
+
+    # Stage 2: score all Stage-1 candidates through full `v2_slim` (+ sub-models + pilot_goal_slim + stopped).
+    scored: list[dict[str, Any]] = []
+    for cand in candidates:
+        tps = cand["turnpoints"]
+        c_pts = [[p["lat"], p["lon"], float(p["radius_m"])] for p in tps]
+        c_names = [p["name"] for p in tps]
+        ss_c = float(cand["ss_km_est"])
+        r_km = route_km(c_pts)
+        seg_c = RW.sample_route_segments([p[0] for p in c_pts], [p[1] for p in c_pts])
+        if not len(seg_c):
+            continue
+        seg_c.insert(0, "task_key", "new")
+        seg_c["has_route"] = True
+        c_cells = set(int(c) for c in seg_c["cell_id"].unique())
+        c_tbls = dict(eval_tbls)
+        c_tbls["cells"] = _cells_slicer_global(c_cells)
+
+        base_c, _, _, _, _, st_c, en_c = _forecast_base_dict(
+            task, data["features"], site, data["tasks"], c_pts, target_date,
+            req.start_solar_h, req.window_h, tpl, ss_c,
+        )
+        kmh_r, goal_r, stop_r, _, _, det_c = _score_route_v2(
+            v2, base_c, site, str(task["key"]), c_pts, ss_c,
+            date_str, st_c, en_c, c_tbls, seg_df=seg_c, return_details=True,
+        )
+        if not is_fc:
+            kmh_f = max(5.0, pred_k_anchor * kmh_r / max(kmh_tpl, 1.0))
+            goal_f = min(1.0, max(0.0, pred_g_anchor + goal_r - goal_tpl))
+        else:
+            kmh_f, goal_f = kmh_r, goal_r
+
+        win_h_f = ss_c / kmh_f if kmh_f > 0 else None
+        legs_c, diff_c = RP.summarize_legs_and_difficulty(
+            det_c["lead_panel"], det_c["pack_panel"], det_c["seg_preds"],
+            c_pts, goal_f, stop_r, det_c["mc_pack_margin_h"], tp_names=c_names,
+        )
+        max_lr = max((lg["risk_score"] for lg in legs_c), default=0)
+        obj, in_tgt = RP.score_committee_objective(
+            goal_f, win_h_f, stop_r, max_lr, goal_min, goal_max, req.target_winner_h, window_h,
+        )
+        scored.append({
+            "_obj": obj,
+            "_seg": seg_c,
+            "_base": base_c,
+            "_st": st_c,
+            "_en": en_c,
+            "_pts": c_pts,
+            "_names": c_names,
+            "_cells": c_cells,
+            "title": cand["title"],
+            "source": cand["source"],
+            "shape": cand["shape"],
+            "turnpoints": tps,
+            "ss_km": round(ss_c, 1),
+            "route_km": round(r_km, 1),
+            "winner_kmh": round(kmh_f, 2),
+            "winner_h": round(win_h_f, 3) if win_h_f is not None else None,
+            "goal_share": round(goal_f, 3),
+            "stopped_prob": round(stop_r, 3) if stop_r is not None else None,
+            "difficulty": diff_c,
+            "in_target": in_tgt,
+            "legs": legs_c,
+            "summary": "",
+        })
+
+    # Pick top diverse finalists.
+    prelim = RP.select_diverse_alternatives(scored, n_alternatives=req.n_alternatives, max_jaccard=0.55)
+
+    # In multi-model forecast mode, refine the winning finalists across every individual model so
+    # their numbers match `POST /predict`'s exact `Mean` blend when loaded into the planner.
+    by_title = {(c["title"], c["ss_km"]): c for c in scored}
+    final_alts: list[dict[str, Any]] = []
+    for alt in prelim:
+        raw_c = by_title.get((alt["title"], alt["ss_km"]))
+        if is_fc and len(calibrated_by_id) > 1 and raw_c is not None:
+            m_kmhs, m_hs, m_goals, m_stops = [], [], [], []
+            c_cells_df = _cells_slicer_global(raw_c["_cells"])
+            for mid, mtbls in calibrated_by_id.items():
+                mt = dict(mtbls)
+                mt["cells"] = c_cells_df
+                mt["land"] = None
+                mk_m, mg_m, ms_m, _, _ = _score_route_v2(
+                    v2, raw_c["_base"], site, str(task["key"]), raw_c["_pts"], alt["ss_km"],
+                    date_str, raw_c["_st"], raw_c["_en"], mt, seg_df=raw_c["_seg"],
+                )
+                m_kmhs.append(mk_m)
+                m_hs.append(alt["ss_km"] / mk_m)
+                m_goals.append(mg_m)
+                if ms_m is not None:
+                    m_stops.append(ms_m)
+            alt["winner_kmh"] = round(float(np.mean(m_kmhs)), 2)
+            alt["winner_h"] = round(float(np.mean(m_hs)), 3)
+            alt["goal_share"] = round(float(np.mean(m_goals)), 3)
+            alt["stopped_prob"] = round(float(np.mean(m_stops)), 3) if m_stops else None
+            max_lr = max((lg["risk_score"] for lg in alt["legs"]), default=0)
+            _, alt["in_target"] = RP.score_committee_objective(
+                alt["goal_share"], alt["winner_h"], alt["stopped_prob"], max_lr,
+                goal_min, goal_max, req.target_winner_h, window_h,
+            )
+
+        # Build concise 1-line committee summary.
+        g_pct = int(round(alt["goal_share"] * 100))
+        wh = alt["winner_h"]
+        wh_s = f"{int(round(wh * 60)) // 60}:{int(round(wh * 60)) % 60:02d}" if wh else "–"
+        crux = next((lg for lg in alt["legs"] if lg.get("is_crux")), None)
+        tgt_tag = "In target" if alt["in_target"] else ("Harder than target" if alt["goal_share"] < goal_min else "Easier than target")
+        crux_tag = f" · crux leg {crux['leg']} ({crux['reasons'][0]})" if crux else " · clean legs"
+        alt["summary"] = f"{tgt_tag} ({g_pct}% goal, {wh_s}){crux_tag}"
+        final_alts.append(alt)
+
+    return {
+        "source": "forecast" if is_fc else "era5",
+        "model_version": STATE.get("model_version", "v2_slim"),
+        "date": date_str,
+        "target": {
+            "goal_min": goal_min,
+            "goal_max": goal_max,
+            "target_winner_h": req.target_winner_h,
+            "shape": req.shape,
+        },
+        "candidates_evaluated": len(scored),
+        "alternatives": final_alts,
     }

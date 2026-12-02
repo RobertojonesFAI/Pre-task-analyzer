@@ -12,7 +12,11 @@ import {
   apiAvailable,
   fetchForecastModels,
   predictRoute,
+  suggestAlternatives,
+  type AlternativeTask,
   type ForecastModelInfo,
+  type LegDiagnostic,
+  type LegRiskLevel,
   type ModelPrediction,
   type Prediction,
 } from "./api";
@@ -32,6 +36,7 @@ type WxMode = "forecast" | "era5";
 type BlendKind = "median" | "mean";
 
 const COLORS: Record<Kind, string> = { takeoff: "#7a7873", sss: "#2f7d3a", tp: "#1d4f99", ess: "#b26a00", goal: "#cf5222" };
+const RISK_COLORS: Record<LegRiskLevel, string> = { low: "#2f7d3a", moderate: "#c5820a", high: "#d45b22", crux: "#b72424" };
 const EMPTY: GeoJSON.FeatureCollection = { type: "FeatureCollection", features: [] };
 const MAX_FROM_SITE_DEG = 3;
 const SNAP_PX = 12;
@@ -75,6 +80,11 @@ let fcChoice = "blend";                // "blend" or a model id
 let fcBlendKind: BlendKind = "mean";
 let fcIncluded = new Set<string>();
 let lastForecast: Prediction | null = null;
+let lastPrediction: Prediction | null = null;
+let showAstar = true;
+let showLegRisk = true;
+let lastAlternatives: AlternativeTask[] = [];
+let previewAltId: string | null = null;
 
 // Live camera QR scanner & global listeners
 let scanner: CameraScanner | null = null;
@@ -167,6 +177,8 @@ async function templateTask(site: PlanContext["site"], d: Day): Promise<X.Task |
 export function attachMap(m: maplibregl.Map) {
   map = m;
   m.addSource("plan", { type: "geojson", data: EMPTY });
+  m.addSource("plan-analysis", { type: "geojson", data: EMPTY });
+  m.addSource("plan-alt", { type: "geojson", data: EMPTY });
   m.addSource("plan-wps", { type: "geojson", data: EMPTY });
   m.addLayer({ id: "plan-cyl-fill", type: "fill", source: "plan", filter: ["==", ["get", "kind"], "cyl"],
     paint: { "fill-color": ["get", "color"], "fill-opacity": 0.06 } });
@@ -176,6 +188,22 @@ export function attachMap(m: maplibregl.Map) {
     paint: { "line-color": "#7a7873", "line-width": 1, "line-dasharray": [3, 2] } });
   m.addLayer({ id: "plan-route", type: "line", source: "plan", filter: ["==", ["get", "kind"], "route"],
     layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#16150f", "line-width": 2.5 } });
+  // Risk-colored leg overlay and A* thermal route
+  m.addLayer({ id: "plan-legs-casing", type: "line", source: "plan-analysis", filter: ["==", ["get", "kind"], "leg"],
+    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": 5.5, "line-opacity": 0.85 } });
+  m.addLayer({ id: "plan-legs", type: "line", source: "plan-analysis", filter: ["==", ["get", "kind"], "leg"],
+    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": ["get", "color"], "line-width": 3.5, "line-opacity": 0.94 } });
+  m.addLayer({ id: "plan-astar-casing", type: "line", source: "plan-analysis", filter: ["==", ["get", "kind"], "astar"],
+    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": 5.2, "line-opacity": 0.88 } });
+  m.addLayer({ id: "plan-astar", type: "line", source: "plan-analysis", filter: ["==", ["get", "kind"], "astar"],
+    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#0e7490", "line-width": 3.0, "line-dasharray": [3.2, 1.8] } });
+  // Violet ghost preview for suggested alternative tasks
+  m.addLayer({ id: "plan-alt-cyl-fill", type: "fill", source: "plan-alt", filter: ["==", ["get", "kind"], "cyl"],
+    paint: { "fill-color": "#6d28d9", "fill-opacity": 0.08 } });
+  m.addLayer({ id: "plan-alt-cyl-line", type: "line", source: "plan-alt", filter: ["==", ["get", "kind"], "cyl"],
+    paint: { "line-color": "#6d28d9", "line-width": 1.6, "line-dasharray": [3, 2] } });
+  m.addLayer({ id: "plan-alt-line", type: "line", source: "plan-alt", filter: ["==", ["get", "kind"], "line"],
+    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#6d28d9", "line-width": 3.0, "line-dasharray": [4.5, 2.2] } });
   m.addLayer({ id: "plan-wps-dot", type: "circle", source: "plan-wps",
     paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 7, 2.5, 11, 4.5],
       "circle-color": ["case", ["get", "extra"], "#7b3fa0", "#3d3c39"], "circle-stroke-color": "#ffffff", "circle-stroke-width": 1.2 } });
@@ -240,6 +268,80 @@ function geometry(): GeoJSON.FeatureCollection {
     if (dist) f.push({ type: "Feature", properties: { kind: "route" }, geometry: { type: "LineString", coordinates: dist.route.map(([la, lo]) => [lo, la]) } });
   }
   return { type: "FeatureCollection", features: f };
+}
+
+function drawAnalysisLayers() {
+  const src = map?.getSource("plan-analysis") as maplibregl.GeoJSONSource | undefined;
+  if (!src) return;
+  const pred = lastPrediction;
+  if (!el || !pred) {
+    src.setData(EMPTY);
+    return;
+  }
+  const features: GeoJSON.Feature[] = [];
+  if (showLegRisk && pred.legs?.length && task.tps.length >= 2) {
+    const pts = dist?.route && dist.route.length === task.tps.length
+      ? dist.route
+      : task.tps.map((p) => [p.lat, p.lon] as [number, number]);
+    for (const lg of pred.legs) {
+      const a = pts[lg.from_idx], b = pts[lg.to_idx];
+      if (!a || !b) continue;
+      features.push({
+        type: "Feature",
+        properties: { kind: "leg", leg: lg.leg, color: RISK_COLORS[lg.risk_level] || "#16150f" },
+        geometry: { type: "LineString", coordinates: [[a[1], a[0]], [b[1], b[0]]] },
+      });
+    }
+  }
+  if (showAstar && pred.astar_route?.coordinates && pred.astar_route.coordinates.length >= 2) {
+    features.push({
+      type: "Feature",
+      properties: { kind: "astar" },
+      geometry: {
+        type: "LineString",
+        coordinates: pred.astar_route.coordinates.map(([la, lo]) => [lo, la]),
+      },
+    });
+  }
+  src.setData({ type: "FeatureCollection", features });
+}
+
+function drawAltPreview(alt: AlternativeTask | null) {
+  const src = map?.getSource("plan-alt") as maplibregl.GeoJSONSource | undefined;
+  if (!src) return;
+  if (!el || !alt || alt.turnpoints.length < 2) {
+    src.setData(EMPTY);
+    return;
+  }
+  const features: GeoJSON.Feature[] = [
+    {
+      type: "Feature",
+      properties: { kind: "line" },
+      geometry: {
+        type: "LineString",
+        coordinates: alt.turnpoints.map((p) => [p.lon, p.lat]),
+      },
+    },
+    ...alt.turnpoints.filter((p) => p.radius_m > 0).map((p) => ({
+      type: "Feature" as const,
+      properties: { kind: "cyl" },
+      geometry: { type: "Polygon" as const, coordinates: [circle(p.lat, p.lon, p.radius_m)] },
+    })),
+  ];
+  src.setData({ type: "FeatureCollection", features });
+  if (map) {
+    const b = new maplibregl.LngLatBounds();
+    alt.turnpoints.forEach((p) => b.extend([p.lon, p.lat]));
+    map.fitBounds(b, { padding: 55, duration: 600, maxZoom: 12 });
+  }
+}
+
+function fitLeg(lg: LegDiagnostic) {
+  if (!map || !task.tps[lg.from_idx] || !task.tps[lg.to_idx]) return;
+  const a = task.tps[lg.from_idx], b = task.tps[lg.to_idx];
+  const bounds = new maplibregl.LngLatBounds();
+  bounds.extend([a.lon, a.lat]).extend([b.lon, b.lat]);
+  map.fitBounds(bounds, { padding: 70, duration: 550, maxZoom: 12 });
 }
 
 function drawWaypoints() {
@@ -381,6 +483,9 @@ export function closePlanner() {
   siteWps = [];
   insertAfter = -1;
   lastForecast = null;
+  lastPrediction = null;
+  lastAlternatives = [];
+  previewAltId = null;
 }
 
 /** Takes the planner off the map (its task is kept for when it opens again). */
@@ -395,6 +500,8 @@ function hide() {
   if (map) {
     showSetRoute(true);
     (map.getSource("plan") as maplibregl.GeoJSONSource | undefined)?.setData(EMPTY);
+    (map.getSource("plan-analysis") as maplibregl.GeoJSONSource | undefined)?.setData(EMPTY);
+    (map.getSource("plan-alt") as maplibregl.GeoJSONSource | undefined)?.setData(EMPTY);
     drawWaypoints();
     map.getCanvas().style.cursor = "";
   }
@@ -584,6 +691,29 @@ function expand() {
     <p class="tp-dist" id="p-dist"></p>
     <div class="btns"><button class="primary" id="p-go" disabled>Predict this task</button></div>
     <div id="p-out"></div>
+    <div class="alt-box" id="p-alt-box">
+      <h5>Suggest alternative tasks</h5>
+      <p class="hint">Searches site waypoints and proven courses for 2–3 diverse tasks inside the committee's target.</p>
+      <div class="alt-grid">
+        <label>Goal min %<input type="number" id="p-alt-gmin" min="10" max="90" step="5" value="40"></label>
+        <label>Goal max %<input type="number" id="p-alt-gmax" min="15" max="95" step="5" value="70"></label>
+        <label>Target h<input type="number" id="p-alt-th" min="0.8" max="6.0" step="0.25" placeholder="auto"></label>
+      </div>
+      <div class="alt-checks">
+        <label>Shape
+          <select id="p-alt-shape">
+            <option value="any">Any</option>
+            <option value="out_and_return">Out &amp; Return</option>
+            <option value="triangle">Triangle</option>
+            <option value="downwind">Downwind</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="p-alt-keep-to" checked> Keep takeoff</label>
+        <label><input type="checkbox" id="p-alt-keep-goal"> Keep goal</label>
+      </div>
+      <div class="btns"><button type="button" id="p-alt-go" disabled>Suggest 3 alternatives</button></div>
+      <div id="p-alt-out"></div>
+    </div>
     <h5>Send it to instruments</h5>
     <div class="btns" id="p-export">
       <button data-x="qr">XCTrack QR</button><button data-x="xctsk">XCTrack .xctsk</button><button data-x="cup">SeeYou .cup</button>
@@ -702,6 +832,7 @@ function expand() {
   });
   $<HTMLSelectElement>("#p-goal").addEventListener("change", (e) => { task.goalType = (e.target as HTMLSelectElement).value as X.Task["goalType"]; changed(true); });
   $("#p-go").addEventListener("click", runPredict);
+  $("#p-alt-go").addEventListener("click", runAlternatives);
   $("#p-export").addEventListener("click", (e) => {
     const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-x]");
     if (b) exportAs(b.dataset.x!);
@@ -776,6 +907,10 @@ function changed(list: boolean) {
 
 function staleResult() {
   lastForecast = null;
+  lastPrediction = null;
+  previewAltId = null;
+  drawAnalysisLayers();
+  drawAltPreview(null);
   if (!el) return;
   $("#p-out").innerHTML = "";
   $("#p-qr").hidden = true;
@@ -796,11 +931,16 @@ function far(): boolean {
 async function updateGo() {
   if (!el) return;
   const go = $<HTMLButtonElement>("#p-go");
+  const altGo = el.querySelector<HTMLButtonElement>("#p-alt-go");
   const ok = API ? await apiAvailable() : false;
   if (!el) return;
   go.disabled = !(ok && day && task.tps.length >= 2 && !far());
   go.title = !day ? "No competition day on record at this site." : !ok ? "The prediction server is not reachable right now."
     : far() ? "The task is too far from this site to predict it with this site's days." : "";
+  if (altGo) {
+    altGo.disabled = !(ok && day);
+    altGo.title = !day ? "No competition day on record at this site." : !ok ? "The prediction server is not reachable right now." : "";
+  }
 }
 
 function renderList() {
@@ -1016,12 +1156,16 @@ function renderForecastResult() {
       ${medTw == null ? "–" : `${medTw >= 0 ? "tailwind" : "headwind"} ${Math.abs(medTw).toFixed(1)} m/s`} ${hasFlightWind ? "at flight height" : "at 700 hPa"}${medC60 != null ? ` · climb ~${medC60.toFixed(1)} m/s` : ""} ·
       ${medCld == null ? "–" : `clouds ${medCld}%`}${medRain != null && medRain >= 0.2 ? ` · rain ${medRain.toFixed(1)} mm` : ""}${headStop != null ? ` · stop risk ${pct(headStop)}` : ""} ·
       ${chips ?? "–"} weather cells.</p>
+    ${renderAnalysisHtml(lastForecast)}
     <table class="fc-table">
       <thead><tr><th>Model</th><th class="num">Time</th><th class="num">Goal</th><th class="num">${hasFlightWind ? "BLH · Tail" : "BLH · W700"}</th></tr></thead>
       <tbody>${rowsHtml}</tbody>
     </table>
     <p class="hint">${parcelNote}${windNote}</p>
     ${skippedHtml}`;
+
+  wireAnalysisHandlers(out, lastForecast);
+  drawAnalysisLayers();
 
   out.querySelectorAll<HTMLInputElement>("input[data-inc]").forEach((cb) => {
     cb.addEventListener("change", () => {
@@ -1041,6 +1185,234 @@ function renderForecastResult() {
       renderForecastResult();
     });
   });
+}
+
+function diffClass(score: number): LegRiskLevel {
+  if (score < 30) return "low";
+  if (score < 55) return "moderate";
+  if (score < 75) return "high";
+  return "crux";
+}
+
+function renderAnalysisHtml(pred: Prediction): string {
+  const diff = pred.difficulty;
+  const legs = pred.legs ?? [];
+  const astar = pred.astar_route;
+  if (!diff && !legs.length && !astar) return "";
+
+  const diffHtml = diff
+    ? `<span class="diff-badge ${diffClass(diff.score)}">Difficulty ${diff.score}/100 · ${esc(diff.label)}</span>`
+    : "";
+  const togglesHtml = `<div class="analysis-toggles">
+      ${astar ? `<button type="button" data-ov="astar" class="${showAstar ? "on" : ""}" title="Toggle A* thermal route on map">A* route</button>` : ""}
+      ${legs.length ? `<button type="button" data-ov="risk" class="${showLegRisk ? "on risk-on" : ""}" title="Toggle leg risk colors on map">Leg risk</button>` : ""}
+    </div>`;
+
+  let astarHtml = "";
+  if (astar) {
+    const det = `${astar.detour_pct >= 0 ? "+" : ""}${astar.detour_pct.toFixed(1)}%`;
+    const saved = astar.time_saved_min > 0.4
+      ? `saves <b>~${astar.time_saved_min.toFixed(0)} min</b> vs straight`
+      : `<b>${Math.round(astar.astar_time_min)} min</b> MacCready`;
+    const clrGain = (astar.min_usable_m != null && astar.straight_min_usable_m != null && astar.min_usable_m > astar.straight_min_usable_m + 50)
+      ? ` · +${Math.round(astar.min_usable_m - astar.straight_min_usable_m)} m safer clearance`
+      : (astar.min_usable_m != null ? ` · min clearance ${Math.round(astar.min_usable_m)} m` : "");
+    astarHtml = `<div class="astar-card">
+      <b>A* thermal line:</b> ${astar.total_km} km (${det}) · ${saved} · avg lift <b>${astar.mean_core60_ms.toFixed(1)} m/s</b>${clrGain}
+      <span class="leg-why">${astar.nodes_expanded.toLocaleString()} nodes explored across ${astar.corridor_cells.toLocaleString()} 1 km cells (16-dir admissible search).</span>
+    </div>`;
+  }
+
+  let legsHtml = "";
+  if (legs.length) {
+    const rows = legs.map((lg) => {
+      const tip = `Leg ${lg.leg} (${lg.from_name} → ${lg.to_name}): ${lg.reasons.join(" · ")} · leader ~${Math.round(lg.mc_lead_min)}m, pack ~${Math.round(lg.mc_pack_min)}m`;
+      const showWhy = lg.is_crux || lg.risk_score >= 45;
+      return `<tr class="leg-row${lg.is_crux ? " leg-crux" : ""}" data-leg="${lg.leg}" title="${esc(tip)}">
+        <td>
+          <span class="leg-name">${lg.leg}. ${esc(lg.from_name)} → ${esc(lg.to_name)}</span>
+          ${showWhy ? `<span class="leg-why">${esc(lg.reasons.slice(0, 2).join(" · "))}</span>` : ""}
+        </td>
+        <td class="num">${lg.km.toFixed(0)}k</td>
+        <td class="num">${windShort(lg.tail_ms)}</td>
+        <td class="num">${lg.core60_ms == null ? "–" : lg.core60_ms.toFixed(1)}</td>
+        <td class="num">${lg.usable_min_m == null ? "–" : `${Math.round(lg.usable_min_m)}m`}</td>
+        <td class="num"><span class="risk-pill ${lg.risk_level}">${lg.is_crux ? "CRUX" : lg.risk_level}</span></td>
+      </tr>`;
+    }).join("");
+    legsHtml = `<table class="leg-table">
+      <thead><tr><th>Leg (click to zoom)</th><th class="num">Dist</th><th class="num">Tail</th><th class="num">Lift</th><th class="num">Min AGL</th><th class="num">Risk</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+  }
+
+  return `<div class="analysis-bar">${diffHtml}${togglesHtml}</div>${astarHtml}${legsHtml}`;
+}
+
+function wireAnalysisHandlers(container: HTMLElement, pred: Prediction) {
+  container.querySelectorAll<HTMLButtonElement>("button[data-ov]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.dataset.ov;
+      if (k === "astar") {
+        showAstar = !showAstar;
+        btn.classList.toggle("on", showAstar);
+      } else if (k === "risk") {
+        showLegRisk = !showLegRisk;
+        btn.classList.toggle("on", showLegRisk);
+        btn.classList.toggle("risk-on", showLegRisk);
+      }
+      drawAnalysisLayers();
+    });
+  });
+  const legByNum = new Map((pred.legs ?? []).map((lg) => [lg.leg, lg]));
+  container.querySelectorAll<HTMLTableRowElement>("tr[data-leg]").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const lg = legByNum.get(Number(tr.dataset.leg));
+      if (lg) fitLeg(lg);
+    });
+  });
+}
+
+function shapeLabel(s: string): string {
+  if (s === "out_and_return") return "O&R";
+  if (s === "triangle") return "Triangle";
+  if (s === "downwind") return "Downwind";
+  return "Course";
+}
+
+function renderAlternatives() {
+  if (!el) return;
+  const out = $("#p-alt-out");
+  if (!lastAlternatives.length) {
+    out.innerHTML = `<p class="hint">No alternative tasks matched these constraints. Try widening the goal range or selecting Shape: Any.</p>`;
+    return;
+  }
+  out.innerHTML = `<div class="alt-list">${lastAlternatives.map((alt) => {
+    const prev = previewAltId === alt.id;
+    const tpsStr = alt.turnpoints.map((p) => p.name).join(" → ");
+    return `<div class="alt-card${prev ? " previewing" : ""}">
+      <div class="alt-card-head">
+        <span class="alt-card-title">${esc(alt.title)}</span>
+        <span class="alt-badge${alt.in_target ? " ok" : ""}">${alt.in_target ? "In target" : shapeLabel(alt.shape)}</span>
+      </div>
+      <div class="alt-metrics"><b>${alt.ss_km} km</b> · Winner <b>${hm(alt.winner_h)}</b> · Goal <b>${pct(alt.goal_share)}</b> · Diff ${alt.difficulty.score}/100${alt.stopped_prob != null ? ` · Stop ${pct(alt.stopped_prob)}` : ""}</div>
+      <div class="alt-summary">${esc(alt.summary)}</div>
+      <div class="alt-tps">${esc(tpsStr)}</div>
+      <div class="alt-actions">
+        <button type="button" data-alt-prev="${esc(alt.id)}" class="${prev ? "on" : ""}">${prev ? "Hide preview" : "Preview on map"}</button>
+        <button type="button" data-alt-load="${esc(alt.id)}" class="load">Load in planner</button>
+      </div>
+    </div>`;
+  }).join("")}</div>`;
+
+  out.querySelectorAll<HTMLButtonElement>("button[data-alt-prev]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.altPrev!;
+      previewAltId = previewAltId === id ? null : id;
+      const picked = lastAlternatives.find((a) => a.id === previewAltId) ?? null;
+      drawAltPreview(picked);
+      renderAlternatives();
+    });
+  });
+  out.querySelectorAll<HTMLButtonElement>("button[data-alt-load]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.altLoad!;
+      const picked = lastAlternatives.find((a) => a.id === id);
+      if (!picked) return;
+      previewAltId = null;
+      drawAltPreview(null);
+      task = {
+        ...task,
+        tps: picked.turnpoints.map((p) => ({
+          name: p.name,
+          desc: "",
+          lat: p.lat,
+          lon: p.lon,
+          alt: 0,
+          radius: p.radius_m,
+          type: (["TAKEOFF", "SSS", "ESS"].includes(p.type) ? p.type : "") as X.TpType,
+        })),
+      };
+      insertAfter = -1;
+      setAdding(false);
+      changed(true);
+      fit();
+      msg(`Loaded "${picked.title}" (${picked.ss_km} km, predicted ${pct(picked.goal_share)} in goal). Click Predict to inspect A* route or export to instruments.`);
+    });
+  });
+}
+
+async function runAlternatives() {
+  if (!ctx || !el || !day) return;
+  const c = ctx, t = day;
+  const btn = $<HTMLButtonElement>("#p-alt-go");
+  const out = $("#p-alt-out");
+  btn.disabled = true;
+  previewAltId = null;
+  drawAltPreview(null);
+
+  const gMinRaw = Number($<HTMLInputElement>("#p-alt-gmin").value);
+  const gMaxRaw = Number($<HTMLInputElement>("#p-alt-gmax").value);
+  const thRaw = $<HTMLInputElement>("#p-alt-th").value.trim();
+  const shape = $<HTMLSelectElement>("#p-alt-shape").value as "any" | "out_and_return" | "triangle" | "downwind";
+  const keepTo = $<HTMLInputElement>("#p-alt-keep-to").checked;
+  const keepGoal = $<HTMLInputElement>("#p-alt-keep-goal").checked;
+
+  const goalMin = Math.max(0.05, Math.min(0.95, (Number.isFinite(gMinRaw) ? gMinRaw : 40) / 100));
+  const goalMax = Math.max(goalMin, Math.min(0.98, (Number.isFinite(gMaxRaw) ? gMaxRaw : 70) / 100));
+  const targetH = thRaw && Number.isFinite(Number(thRaw)) && Number(thRaw) > 0.4 ? Number(thRaw) : null;
+
+  let startSolar: number | undefined;
+  if (task.gates[0] && (wxMode === "forecast" || task.gates[0] !== tplGate)) {
+    const [h, m] = task.gates[0].split(":").map(Number);
+    startSolar = (((h + m / 60 + c.site.lon / 15) % 24) + 24) % 24;
+  }
+  let windowH: number | undefined;
+  if (task.gates[0] && task.deadline) {
+    const [sh, sm] = task.gates[0].split(":").map(Number);
+    const [eh, em] = task.deadline.split(":").map(Number);
+    const diff = (((eh * 60 + em) - (sh * 60 + sm)) + 1440) % 1440;
+    if (diff >= 30 && diff <= 600) windowH = Math.round((diff / 60) * 100) / 100;
+  }
+
+  const route = task.tps.length >= 2 ? task.tps.map((p) => [p.lat, p.lon, p.radius] as [number, number, number]) : undefined;
+  const tpNames = task.tps.length >= 2 ? task.tps.map((p) => p.name) : undefined;
+  const wps = [...extraWps, ...siteWps].slice(0, 250).map((w) => [w.name, w.lat, w.lon, w.alt ?? null] as [string, number, number, number | null]);
+
+  const weather = wxMode === "forecast"
+    ? {
+        source: "forecast" as const,
+        date: fcDate,
+        models: fcChoice === "blend" ? fcModels.filter((m) => m.available).map((m) => m.id) : [fcChoice],
+      }
+    : { source: "era5" as const };
+
+  out.innerHTML = `<p class="hint">Searching alternative tasks targeting ${Math.round(goalMin * 100)}–${Math.round(goalMax * 100)}% in goal…</p>`;
+  try {
+    const res = await suggestAlternatives({
+      site: c.site.id,
+      template: t.key,
+      route,
+      tp_names: tpNames,
+      start_solar_h: startSolar,
+      window_h: windowH,
+      weather,
+      goal_min: goalMin,
+      goal_max: goalMax,
+      target_winner_h: targetH,
+      shape,
+      keep_takeoff: keepTo,
+      keep_goal: keepGoal,
+      n_alternatives: 3,
+      waypoints: wps.length ? wps : undefined,
+    });
+    if (!el) return;
+    lastAlternatives = res.alternatives ?? [];
+    renderAlternatives();
+  } catch (e) {
+    if (el) out.innerHTML = `<p class="hint">Alternative search failed: ${esc(String((e as Error).message || e))}</p>`;
+  }
+  updateGo();
 }
 
 async function runPredict() {
@@ -1072,6 +1444,10 @@ async function runPredict() {
   }
 
   const route = task.tps.map((p) => [p.lat, p.lon, p.radius] as [number, number, number]);
+  const tpNames = task.tps.map((p, i) => p.name || `TP${pad2(i + 1)}`);
+  const optRoute = dist?.route && dist.route.length === task.tps.length
+    ? dist.route.map(([la, lo]) => [la, lo] as [number, number])
+    : undefined;
 
   if (wxMode === "forecast") {
     const modelIds = fcChoice === "blend"
@@ -1083,6 +1459,9 @@ async function runPredict() {
         site: c.site.id,
         template: t.key,
         route,
+        tp_names: tpNames,
+        opt_route: optRoute,
+        include_astar: true,
         ss_km: ss != null ? Math.round(ss * 100) / 100 : undefined,
         start_solar_h: startSolar,
         window_h: windowH,
@@ -1090,6 +1469,7 @@ async function runPredict() {
       });
       if (!el) return;
       lastForecast = j;
+      lastPrediction = j;
       if (fcChoice === "blend") {
         const returnedIds = (j.models ?? []).map((m) => m.id);
         const kept = returnedIds.filter((id) => fcIncluded.has(id));
@@ -1109,12 +1489,16 @@ async function runPredict() {
       site: c.site.id,
       template: t.key,
       route,
+      tp_names: tpNames,
+      opt_route: optRoute,
+      include_astar: true,
       ss_km: ss != null ? Math.round(ss * 100) / 100 : undefined,
       start_solar_h: startSolar,
       window_h: windowH,
       weather: { source: "era5" },
     });
     if (!el) return;
+    lastPrediction = j;
     const w = j.weather || {};
     const tw = modelTail(w);
     const isFlt = w.tail_lead_mean != null;
@@ -1124,7 +1508,10 @@ async function runPredict() {
       <p class="hint">With the weather and pilots of ${esc(t.date)}. For that day's task as it was set the model predicted ${hm(asSet)} and ${pct(t.pred_goal)}.
         ${j.ss_km} km speed section · boundary layer ${w.blh_mean == null ? "–" : Math.round(w.blh_mean)} m ·
         ${tw == null ? "–" : `${tw >= 0 ? "tailwind" : "headwind"} ${Math.abs(tw).toFixed(1)} m/s`} ${isFlt ? "at flight height" : "at 700 hPa"}${w.pred_core60_lead_mean != null ? ` · climb ~${w.pred_core60_lead_mean.toFixed(1)} m/s` : ""}${j.stopped_prob != null ? ` · stop risk ${pct(j.stopped_prob)}` : ""} ·
-        ${w.route_chips ?? "–"} weather cells along the route.</p>`;
+        ${w.route_chips ?? "–"} weather cells along the route.</p>
+      ${renderAnalysisHtml(j)}`;
+    wireAnalysisHandlers(out, j);
+    drawAnalysisLayers();
   } catch (e) {
     if (el) out.innerHTML = `<p class="hint">The prediction failed: ${esc(String((e as Error).message || e))}</p>`;
   }
