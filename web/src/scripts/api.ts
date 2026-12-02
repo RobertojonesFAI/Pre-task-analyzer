@@ -56,6 +56,103 @@ export type BlendSummary = {
   };
 };
 
+export type LegRiskLevel = "low" | "moderate" | "high" | "crux";
+
+export type LegDiagnostic = {
+  leg: number;
+  from_idx: number;
+  to_idx: number;
+  from_name: string;
+  to_name: string;
+  km: number;
+  bearing_deg: number;
+  eta_lead_utc: string | null;
+  eta_pack_utc: string | null;
+  tail_ms: number | null;
+  pack_tail_ms: number | null;
+  cross_ms: number | null;
+  wind_flt_ms: number | null;
+  gust10_max_ms: number | null;
+  core60_ms: number | null;
+  usable_mean_m: number | null;
+  usable_min_m: number | null;
+  pack_usable_min_m: number | null;
+  p_climb_low: number | null;
+  p_climb_cruise: number | null;
+  lee_share: number | null;
+  rain_max_mmh: number | null;
+  mc_lead_min: number;
+  mc_pack_min: number;
+  unflyable: boolean;
+  risk_score: number;
+  risk_level: LegRiskLevel;
+  is_crux: boolean;
+  reasons: string[];
+};
+
+export type DifficultyInfo = {
+  score: number;
+  label: string;
+};
+
+export type AStarRoute = {
+  coordinates: [number, number][];
+  leg_paths: [number, number][][];
+  total_km: number;
+  straight_km: number;
+  detour_pct: number;
+  astar_time_min: number;
+  straight_time_min: number;
+  time_saved_min: number;
+  risk_cost_saved_min: number;
+  mean_core60_ms: number;
+  min_usable_m: number | null;
+  straight_min_usable_m: number | null;
+  mean_p_climb_cruise: number;
+  nodes_expanded: number;
+  corridor_cells: number;
+};
+
+export type AlternativeTurnpoint = {
+  name: string;
+  lat: number;
+  lon: number;
+  radius_m: number;
+  type: string;
+};
+
+export type AlternativeTask = {
+  id: string;
+  title: string;
+  source: string;
+  shape: string;
+  turnpoints: AlternativeTurnpoint[];
+  ss_km: number;
+  route_km: number;
+  winner_kmh: number;
+  winner_h: number | null;
+  goal_share: number;
+  stopped_prob: number | null;
+  difficulty: DifficultyInfo;
+  in_target: boolean;
+  legs: LegDiagnostic[];
+  summary: string;
+};
+
+export type AlternativesResponse = {
+  source: "era5" | "forecast";
+  model_version?: string;
+  date: string;
+  target: {
+    goal_min: number;
+    goal_max: number;
+    target_winner_h: number | null;
+    shape: string;
+  };
+  candidates_evaluated: number;
+  alternatives: AlternativeTask[];
+};
+
 export type Prediction = {
   source?: "era5" | "forecast";
   model_version?: string;
@@ -66,6 +163,9 @@ export type Prediction = {
   winner_h: number | null;
   goal_share: number;
   stopped_prob?: number | null;
+  difficulty?: DifficultyInfo | null;
+  legs?: LegDiagnostic[];
+  astar_route?: AStarRoute | null;
   window_utc: [string, string];
   weather: Record<string, number | null>;
   blend?: BlendSummary;
@@ -106,6 +206,9 @@ export async function predictRoute(body: {
   site: string;
   template: string;
   route: [number, number, number][];
+  tp_names?: string[];
+  opt_route?: [number, number][];
+  include_astar?: boolean;
   ss_km?: number;
   start_solar_h?: number;
   window_h?: number;
@@ -119,4 +222,32 @@ export async function predictRoute(body: {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : r.statusText);
   return j as Prediction;
+}
+
+export async function suggestAlternatives(body: {
+  site: string;
+  template: string;
+  route?: [number, number, number][];
+  tp_names?: string[];
+  start_solar_h?: number;
+  window_h?: number;
+  weather?: WeatherRequest;
+  goal_min?: number;
+  goal_max?: number;
+  target_winner_h?: number | null;
+  shape?: "any" | "out_and_return" | "triangle" | "downwind";
+  keep_takeoff?: boolean;
+  keep_goal?: boolean;
+  max_km?: number;
+  n_alternatives?: number;
+  waypoints?: [string, number, number, number | null][];
+}): Promise<AlternativesResponse> {
+  const r = await fetch(`${API}/alternatives`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : r.statusText);
+  return j as AlternativesResponse;
 }
