@@ -16,7 +16,7 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
-from pta import grid, lgb_compact as LC, route_weather as RW, terrain
+from pta import grid, lgb_compact as LC, route_weather as RW, s7f, terrain
 
 # 16-neighbor grid steps (8 Moore + 8 knight moves) reduce octile angular distortion from ~8% to <1.8%.
 NEIGHBORS_16: tuple[tuple[int, int], ...] = (
@@ -148,6 +148,7 @@ def summarize_legs_and_difficulty(
     n_pack = len(pack_panel)
     c60_p = np.asarray(seg_preds.get("c60_pack", np.full(n_pack, np.nan)), dtype=np.float64)
     u_p = np.asarray(seg_preds.get("u_pack", np.full(n_pack, np.nan)), dtype=np.float64)
+    p_lo_l = np.asarray(seg_preds.get("p_landout_lead", np.full(n_lead, np.nan)), dtype=np.float64)
 
     def _name(idx: int) -> str:
         if tp_names and idx < len(tp_names) and tp_names[idx]:
@@ -188,12 +189,14 @@ def summarize_legs_and_difficulty(
         u_sub = u_l[ml]
         plow_sub = p_low[ml]
         pcr_sub = p_cr[ml]
+        plo_sub = p_lo_l[ml]
 
         core60_ms = _wm(c60_sub)
         usable_mean = _wm(u_sub)
         usable_min = float(np.nanmin(u_sub)) if np.isfinite(u_sub).any() else float("nan")
         p_low_mean = _wm(plow_sub)
         p_cr_mean = _wm(pcr_sub)
+        pred_landout_prob = _wm(plo_sub)
 
         if "seg_upslope" in sub_l:
             ups = sub_l["seg_upslope"].to_numpy(dtype=np.float64)
@@ -284,7 +287,14 @@ def summarize_legs_and_difficulty(
                 reasons_scored.append((pts_g, f"Strong gusts ({gust_max:.1f} m/s)"))
         r_wx = min(15.0, r_wx)
 
-        risk_score = int(round(_clamp(r_wind + r_clear + r_lift + r_wx, 0.0, 100.0)))
+        risk_raw = r_wind + r_clear + r_lift + r_wx
+        if math.isfinite(pred_landout_prob):
+            r_lo = _clamp((pred_landout_prob - 0.08) / 0.42, 0.0, 1.0) * 100.0
+            risk_raw = 0.72 * risk_raw + 0.28 * r_lo
+            if pred_landout_prob >= 0.22:
+                reasons_scored.append((r_lo * 0.35, f"High landout risk ({int(round(pred_landout_prob * 100))}%)"))
+
+        risk_score = int(round(_clamp(risk_raw, 0.0, 100.0)))
         reasons_scored.sort(key=lambda x: x[0], reverse=True)
         reasons = [txt for _, txt in reasons_scored[:3]]
         if not reasons:
@@ -318,6 +328,7 @@ def summarize_legs_and_difficulty(
             "pack_usable_min_m": _clean(pack_usable_min, 0),
             "p_climb_low": _clean(p_low_mean, 3),
             "p_climb_cruise": _clean(p_cr_mean, 3),
+            "pred_landout_prob": _clean(pred_landout_prob, 3),
             "lee_share": _clean(lee_share, 2),
             "rain_max_mmh": _clean(rain_max, 1),
             "mc_lead_min": round(mc_lead_min, 1),
@@ -585,7 +596,22 @@ def _build_corridor_cost_field(
     pen_lee = np.where((upslope < -1.0) & (w_spd >= 4.0), 0.35 * np.minimum((-upslope - 1.0) / 4.0, 1.0), 0.0)
     pen_low = 0.25 * np.maximum(0.0, 0.30 - p_low) / 0.30
     pen_rain = 0.60 * np.minimum(np.maximum(rain, 0.0), 3.0)
-    risk_mult = 1.0 + pen_clear + pen_lee + pen_low + pen_rain
+    pen_landout = np.zeros(n_nodes, dtype=np.float64)
+    lo_mod = sub_models.get("landout_prob")
+    if lo_mod is not None:
+        f_lo = lo_mod["features"]
+        X_lo = LC._align_panel_matrix(panel, f_lo)
+        if "agl_in" in f_lo:
+            X_lo[:, f_lo.index("agl_in")] = 300.0
+        if "agl_in_frac" in f_lo:
+            X_lo[:, f_lo.index("agl_in_frac")] = 300.0 / np.maximum(usable, 100.0)
+        if "gaggle_n_prev5m" in f_lo:
+            X_lo[:, f_lo.index("gaggle_n_prev5m")] = 0.0
+        if "p_climb_v1" in f_lo:
+            X_lo[:, f_lo.index("p_climb_v1")] = p_low
+        p_lo = np.clip(LC.eval_compact_batch(lo_mod, X_lo), 0.0, 1.0)
+        pen_landout = 1.40 * np.maximum(0.0, p_lo - 0.12)
+    risk_mult = 1.0 + pen_clear + pen_lee + pen_low + pen_rain + pen_landout
 
     # Precompute map `(row, col) -> compact node index`.
     rc_to_idx = {(int(r), int(c)): i for i, (r, c) in enumerate(zip(rr, cc))}
@@ -817,7 +843,9 @@ def plan_astar_route(
     straight_min_usable = float("inf")
     total_expanded = 0
     total_corridor = 0
-    cum_km = 0.0
+    elapsed_h = 0.0
+    eff_kmh = RW.LEADER_KMH
+    leg_etas_utc: list[str] = []
 
     for fi, ti, pair_km in pairs:
         # Use S7F optimized touchpoints when provided; otherwise cylinder centers + destination cylinder radius.
@@ -830,10 +858,11 @@ def plan_astar_route(
             goal_ll = (float(pts[ti][0]), float(pts[ti][1]))
             dest_rad_km = max(float(pts[ti][2]) / 1000.0 if len(pts[ti]) > 2 else 0.4, 0.25)
 
-        eta_h = min((cum_km + 0.5 * pair_km) / RW.LEADER_KMH, win_h)
+        # Dynamic chained ETA: accumulate solved A* leg times instead of assuming fixed speed.
+        eta_h = min(elapsed_h + 0.5 * pair_km / max(eff_kmh, 12.0), win_h)
         t_leg = (pd.Timestamp(start_utc) + pd.Timedelta(hours=eta_h)).round("h")
         t_leg = min(max(t_leg, start_h), end_h)
-        cum_km += pair_km
+        leg_etas_utc.append(str(t_leg))
 
         field = _build_corridor_cost_field(
             start_ll, goal_ll, dest_rad_km, t_leg, tables, sub_models,
@@ -846,9 +875,13 @@ def plan_astar_route(
                 all_coords.extend(fallback_line)
             else:
                 all_coords.append(fallback_line[-1])
+            elapsed_h += pair_km / max(eff_kmh, 12.0)
             continue
 
         res = _astar_single_leg(field, goal_ll, dest_rad_km)
+        leg_h = max(res["astar_time_min"] / 60.0, 0.02)
+        elapsed_h += leg_h
+        eff_kmh = _clamp(res["astar_km"] / leg_h, 12.0, 55.0)
         lcoords = res["coordinates"]
         # Anchor endpoints smoothly onto exact start/goal touchpoints if within 1.5 km.
         if lcoords:
@@ -891,6 +924,7 @@ def plan_astar_route(
         "min_usable_m": _clean(min_usable, 0) if math.isfinite(min_usable) else None,
         "straight_min_usable_m": _clean(straight_min_usable, 0) if math.isfinite(straight_min_usable) else None,
         "mean_p_climb_cruise": round(pcr_weighted / max(tot_a_km, 0.1), 3),
+        "leg_etas_utc": leg_etas_utc,
         "nodes_expanded": int(total_expanded),
         "corridor_cells": int(total_corridor),
     }
@@ -1045,7 +1079,7 @@ def generate_candidate_tasks(
         if not active or any(d < 2.5 for _, _, d in active):
             return
         ss_est = _approx_ss_km(tps)
-        if not (min_km <= ss_est <= eff_max_km):
+        if not (min_km * 0.85 <= ss_est <= eff_max_km * 1.15):
             return
         cand_shape = _classify_shape(tps)
         if shape != "any" and cand_shape != shape:
@@ -1173,9 +1207,23 @@ def generate_candidate_tasks(
                 _add([takeoff, sss_to, _tp(w["name"], w["lat"], w["lon"], 1000, ""), g], "synthesized", f"Downwind via {w['name']} to {g['name']}")
                 break
 
-    # Pre-select up to 20 structurally varied candidates closest to target distance band for Stage 2 scoring.
+    # Pre-select top coarse candidates, compute exact FAI S7F §7.2 optimized distances & touchpoints,
+    # and enforce exact distance bounds before Stage 2 model scoring.
     candidates.sort(key=lambda c: (0 if c["source"] == "mutated" else (1 if c["source"] == "historical" else 2), abs(c["ss_km_est"] - target_km)))
-    return candidates[:20]
+    refined: list[dict[str, Any]] = []
+    for cand in candidates[:28]:
+        opt = s7f.optimize_task_route(cand["turnpoints"])
+        ss_exact = float(opt["ss_km"]) if opt["ss_km"] is not None else float(cand["ss_km_est"])
+        if not (min_km <= ss_exact <= eff_max_km):
+            continue
+        cand["ss_km_est"] = ss_exact
+        cand["task_km_exact"] = float(opt["task_km"]) if opt["task_km"] is not None else ss_exact
+        cand["opt_route"] = opt["route"]
+        refined.append(cand)
+        if len(refined) >= 20:
+            break
+    refined.sort(key=lambda c: (0 if c["source"] == "mutated" else (1 if c["source"] == "historical" else 2), abs(c["ss_km_est"] - target_km)))
+    return refined[:20]
 
 
 def score_committee_objective(
