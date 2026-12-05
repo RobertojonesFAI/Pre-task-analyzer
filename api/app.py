@@ -25,6 +25,7 @@ import math
 import os
 import sys
 import time
+from contextlib import asynccontextmanager
 from datetime import date as date_cls
 from functools import lru_cache
 from pathlib import Path
@@ -64,7 +65,13 @@ WEATHER_KEEP_V2 = [
     "pred_core60_lead_mean", "pred_usable_lead_mean", "mc_sub_speed_lead_kmh",
 ]
 
-app = FastAPI(title="Pre-task Analyzer API", version="2")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    load_from()
+    yield
+
+
+app = FastAPI(title="Pre-task Analyzer API", version="2", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_methods=["GET", "POST"], allow_headers=["*"])
 STATE: dict[str, Any] = {}
 
@@ -214,8 +221,7 @@ def load_from(db_dir: Path | None = None, web_dir: Path | None = None) -> None:
     STATE["loaded_s"] = round(time.time() - t0, 1)
 
 
-@app.on_event("startup")
-def load():  # noqa: D401  (FastAPI startup hook)
+def load():
     load_from()
 
 
