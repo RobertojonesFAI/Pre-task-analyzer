@@ -208,8 +208,16 @@ def load_from(db_dir: Path | None = None, web_dir: Path | None = None) -> None:
         pilot_path = next((p for p in pilot_candidates if p.exists()), None)
         pdf = pd.read_parquet(pilot_path) if pilot_path is not None else None
         STATE["pilot_df"], STATE["pilot_idx"] = _index_pilot_fields(pdf)
+
+        tv1_candidates = [
+            DB / "models" / "thermal_v1" / "compact_thermal_v1.json",
+            WEB / "compact_thermal_v1.json",
+        ]
+        tv1_path = next((p for p in tv1_candidates if p.exists()), None)
+        STATE["thermal_v1"] = json.loads(tv1_path.read_text(encoding="utf-8")) if tv1_path is not None else None
     else:
         STATE["v2"] = None
+        STATE["thermal_v1"] = None
         STATE["model_version"] = str(STATE["model"].get("version") or "v1")
         raw_tables = TM.load_tables(DB)
         for k in ("single", "levels", "extra", "static", "elev"):
@@ -268,6 +276,7 @@ def health():
         "pilot_rows": 0 if STATE.get("pilot_df") is None else len(STATE["pilot_df"]),
         "forecast_models": len(FC.MODELS),
         "qm_models": qm_models,
+        "thermal_v1_loaded": STATE.get("thermal_v1") is not None,
     }
 
 
@@ -685,6 +694,25 @@ def _score_route_v2(
         stopped_prob = min(1.0, max(0.0, float(LC.eval_compact_one(m_stop, x_stop))))
 
     if return_details:
+        tv1 = STATE.get("thermal_v1")
+        lo_mod = (tv1 or {}).get("landout_prob_fc") if isinstance(tv1, dict) else None
+        if lo_mod is not None and len(lead_panel):
+            f_lo = lo_mod["features"]
+            X_lo = LC._align_panel_matrix(lead_panel, f_lo)
+            if "agl_in" in f_lo:
+                X_lo[:, f_lo.index("agl_in")] = 300.0
+            if "agl_in_frac" in f_lo and "u_lead" in seg_preds:
+                X_lo[:, f_lo.index("agl_in_frac")] = 300.0 / np.maximum(seg_preds["u_lead"], 100.0)
+            if "gaggle_n_prev5m" in f_lo:
+                X_lo[:, f_lo.index("gaggle_n_prev5m")] = 0.0
+            if "p_climb_v1" in f_lo and "p_low_lead" in seg_preds:
+                X_lo[:, f_lo.index("p_climb_v1")] = seg_preds["p_low_lead"]
+            p_lo = np.clip(LC.eval_compact_batch(lo_mod, X_lo), 0.0, 1.0)
+            cal_k = (tv1 or {}).get("landout_calibration")
+            if isinstance(cal_k, dict) and cal_k.get("x") and cal_k.get("y"):
+                p_lo = np.interp(p_lo, np.asarray(cal_k["x"], float), np.asarray(cal_k["y"], float))
+            seg_preds["p_landout_lead"] = np.clip(p_lo, 0.0, 1.0)
+
         pack_margin = sub_row.get("mc_sub_margin_pack_h")
         if pack_margin is None or pd.isna(pack_margin):
             pack_margin = wx_row.get("mc_rad_margin_pack_h")
@@ -948,8 +976,12 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
             det_cons["mc_pack_margin_h"], tp_names=req.tp_names,
         )
         if req.include_astar:
+            astar_mods = dict(v2["models"])
+            tv1 = STATE.get("thermal_v1")
+            if isinstance(tv1, dict) and tv1.get("landout_prob_fc") is not None:
+                astar_mods["landout_prob"] = tv1["landout_prob_fc"]
             astar_route = RP.plan_astar_route(
-                pts, start, end, cons_tbls, v2["models"],
+                pts, start, end, cons_tbls, astar_mods,
                 opt_route=req.opt_route, cell_slicer=_cells_slicer_global,
             )
 
@@ -1055,8 +1087,12 @@ def predict(req: Request):
         astar_route = None
         if req.include_astar:
             corridor_tbls = _corridor_era5_tables(pts)
+            astar_mods = dict(v2["models"])
+            tv1 = STATE.get("thermal_v1")
+            if isinstance(tv1, dict) and tv1.get("landout_prob_fc") is not None:
+                astar_mods["landout_prob"] = tv1["landout_prob_fc"]
             astar_route = RP.plan_astar_route(
-                pts, start_new, end_new, corridor_tbls, v2["models"],
+                pts, start_new, end_new, corridor_tbls, astar_mods,
                 opt_route=req.opt_route, cell_slicer=_cells_slicer_global,
             )
 

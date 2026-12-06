@@ -24,13 +24,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("db", type=Path)
     parser.add_argument("--out", type=Path, help="output folder (default DB/web_data)")
+    parser.add_argument("--model-dir", type=Path, help="thermal model folder (default DB/models/thermal_v0)")
     parser.add_argument("--min-crossings", type=int, default=20)
     args = parser.parse_args()
     out = args.out or args.db / "web_data"
     (out / "cells").mkdir(parents=True, exist_ok=True)
 
     sites = pd.read_parquet(args.db / "sites.parquet")
-    model_dir = args.db / "models" / "thermal_v0"
+    model_dir = args.model_dir or (args.db / "models" / "thermal_v0")
     cells = pd.read_parquet(model_dir / "cells.parquet") if (model_dir / "cells.parquet").exists() else pd.DataFrame()
     metrics = json.loads((model_dir / "metrics.json").read_text()) if (model_dir / "metrics.json").exists() else {}
 
