@@ -384,6 +384,9 @@ body {
 }
 .alt-actions button.on { border-color: #6d28d9; background: #ede9fe; color: #5b21b6; font-weight: 600; }
 .alt-actions button.load { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.unc-band {
+  display: block; margin-top: 2px; font-size: 10.5px; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
 
 @media (max-width: 760px) {
   body { grid-template-columns: 1fr; grid-template-rows: minmax(0, 46vh) 1fr; }
