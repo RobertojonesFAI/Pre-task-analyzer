@@ -243,83 +243,9 @@ class SampleDEM:
 
 
 # ── Native 30 m terrain layers & ray-marched mountain cast shadows ───────────
-
-
-def _bilinear_sample_2d(arr: np.ndarray, r: np.ndarray, c: np.ndarray) -> np.ndarray:
-    """Fast vectorized bilinear interpolation on a 2D float32 array."""
-    h, w = arr.shape
-    rc = np.clip(r, 0.0, h - 1.0001)
-    cc = np.clip(c, 0.0, w - 1.0001)
-    r0 = rc.astype(np.int32)
-    c0 = cc.astype(np.int32)
-    fr = (rc - r0).astype(np.float32)
-    fc = (cc - c0).astype(np.float32)
-    v00 = arr[r0, c0]
-    v01 = arr[r0, c0 + 1]
-    v10 = arr[r0 + 1, c0]
-    v11 = arr[r0 + 1, c0 + 1]
-    return (1.0 - fr) * ((1.0 - fc) * v00 + fc * v01) + fr * ((1.0 - fc) * v10 + fc * v11)
-
-
-def slope_sun_30m_with_shadows(
-    z_h: np.ndarray,
-    hp: int,
-    n_rows: int,
-    n_cols: int,
-    dy: float,
-    dx_med: float,
-    n_east: np.ndarray,
-    n_north: np.ndarray,
-    n_up: np.ndarray,
-    az_deg: float,
-    el_deg: float,
-) -> np.ndarray:
-    """Compute 30 m direct solar irradiance cos(i) masked by ray-marched cast terrain shadows."""
-    if el_deg <= 0.0:
-        return np.zeros((n_rows, n_cols), dtype=np.float32)
-
-    az = math.radians(az_deg)
-    el = math.radians(el_deg)
-    s_east = math.cos(el) * math.sin(az)
-    s_north = math.cos(el) * math.cos(az)
-    s_up = math.sin(el)
-
-    cos_i = np.clip(
-        n_east * s_east + n_north * s_north + n_up * s_up,
-        0.0,
-        1.0,
-    ).astype(np.float32)
-
-    # Ray-march from every display pixel toward the sun across the haloed 30 m DEM
-    z_disp = z_h[hp : hp + n_rows, hp : hp + n_cols]
-    z_max = float(np.max(z_h))
-    tan_el = math.tan(el)
-    max_dist_m = min((z_max - float(np.min(z_disp))) / max(tan_el, 0.12) + 90.0, hp * min(dy, dx_med) * 0.98)
-
-    # Step schedule: fine 22 m steps near the pixel (sharp local crags), 40 m steps farther out
-    d_near = np.arange(25.0, min(1400.0, max_dist_m), 25.0, dtype=np.float32)
-    d_far = np.arange(1400.0, max_dist_m + 1.0, 42.0, dtype=np.float32) if max_dist_m > 1400.0 else np.empty(0, np.float32)
-    dists = np.concatenate([d_near, d_far])
-
-    rr_base, cc_base = np.meshgrid(
-        np.arange(hp, hp + n_rows, dtype=np.float32),
-        np.arange(hp, hp + n_cols, dtype=np.float32),
-        indexing="ij",
-    )
-    dr_per_m = -math.cos(az) / dy       # north = -row
-    dc_per_m = math.sin(az) / dx_med    # east = +col
-
-    max_horizon_tan = np.full((n_rows, n_cols), -1e3, dtype=np.float32)
-    for d in dists:
-        z_remote = _bilinear_sample_2d(z_h, rr_base + d * dr_per_m, cc_base + d * dc_per_m)
-        slope_tan = (z_remote - z_disp) / d
-        np.maximum(max_horizon_tan, slope_tan, out=max_horizon_tan)
-
-    # Soft penumbra across the ~0.53 deg solar disc + subtle DEM smoothing tolerance
-    penumbra = 0.014
-    t = np.clip((tan_el - max_horizon_tan + 0.5 * penumbra) / penumbra, 0.0, 1.0)
-    sunlit = (t * t * (3.0 - 2.0 * t)).astype(np.float32)
-    return sunlit * cos_i
+# Shared implementations live in `pta/terrain.py`.
+_bilinear_sample_2d = terrain.bilinear_sample_2d
+slope_sun_30m_with_shadows = terrain.slope_sun_30m_with_shadows
 
 
 def extract_30m_layers(dem, site: SiteSpec) -> dict[str, np.ndarray | float]:

@@ -213,3 +213,182 @@ def sun_on_cell(cells, azimuth, elevation):
             cos_i = math.cos(sl) * np.sin(el) + math.sin(sl) * np.cos(el) * np.cos(az - math.radians(45 * a))
             total = total + np.asarray(cells[f"sun_{name}_{k + 1}"], float) * np.maximum(cos_i, 0)
     return np.where(np.asarray(elevation) > 0, total, 0.0)
+
+
+# ── Cast-shadow horizon angles (1 km grid) & 30 m ray-marched shadows ────────
+
+HORIZON_COLS = [f"hor_{a}" for a in ASPECTS]
+_HORIZON_DIRS = (
+    ("n", 1, 0),
+    ("ne", 1, 1),
+    ("e", 0, 1),
+    ("se", -1, 1),
+    ("s", -1, 0),
+    ("sw", -1, -1),
+    ("w", 0, -1),
+    ("nw", 1, -1),
+)
+
+
+def cell_horizons(cells_df, max_dist_km: float = 15.0):
+    """Compute 8-azimuth horizon elevation angles (`hor_n..hor_nw`, degrees), sky-view factor
+    (`sky_view_factor`, 0-1), and `dist_ridge_km` directly on the 1 km `cells.parquet` grid.
+
+    Uses vectorized `np.searchsorted` on `cell_id` so arbitrary multi-site subsets are processed
+    with low memory and zero DEM tile re-reads.
+    """
+    import pandas as pd
+
+    if cells_df is None or not len(cells_df):
+        return pd.DataFrame(columns=["cell_id", *HORIZON_COLS, "sky_view_factor", "dist_ridge_km"])
+
+    c = cells_df.drop_duplicates("cell_id").sort_values("cell_id").reset_index(drop=True)
+    cids = c["cell_id"].to_numpy(dtype=np.int64)
+    n = len(cids)
+    rows = cids // grid.CELL_COLS
+    cols = cids % grid.CELL_COLS
+    lat = c["lat"].to_numpy(dtype=np.float64) if "lat" in c else (grid.LAT0 + (rows + 0.5) * grid.CELL_DEG)
+    cos_lat = np.maximum(np.cos(np.radians(lat)), 0.15)
+
+    z_obs = c["elev_mean"].to_numpy(dtype=np.float64)
+    z_block = c["elev_max"].to_numpy(dtype=np.float64) if "elev_max" in c else z_obs
+    z_block = np.where(np.isfinite(z_block), z_block, z_obs)
+
+    is_ridge = np.zeros(n, dtype=bool)
+    if "tpi_5km" in c:
+        is_ridge |= c["tpi_5km"].to_numpy(dtype=np.float64) > 100.0
+    if "ridge_share" in c:
+        is_ridge |= c["ridge_share"].to_numpy(dtype=np.float64) > 0.35
+
+    dy_km = grid.CELL_DEG * 111.32
+    max_steps = max(1, int(math.ceil(max_dist_km / dy_km)))
+    hor_deg = np.zeros((n, len(_HORIZON_DIRS)), dtype=np.float32)
+    dist_ridge = np.where(is_ridge, 0.0, float(max_dist_km)).astype(np.float32)
+
+    for a_idx, (_, dr, dc) in enumerate(_HORIZON_DIRS):
+        step_km = np.hypot(dr * dy_km, dc * dy_km * cos_lat)
+        max_tan = np.zeros(n, dtype=np.float64)
+        for k in range(1, max_steps + 1):
+            d_km = k * step_km
+            in_range = d_km <= max_dist_km + 0.5
+            if not in_range.any():
+                break
+            q_ids = (rows + k * dr) * grid.CELL_COLS + ((cols + k * dc) % grid.CELL_COLS)
+            pos = np.searchsorted(cids, q_ids)
+            pos_safe = np.minimum(pos, n - 1)
+            found = in_range & (cids[pos_safe] == q_ids)
+            if not found.any():
+                continue
+            dz = z_block[pos_safe] - z_obs
+            tan_ang = np.where(found, dz / np.maximum(d_km * 1000.0, 1.0), 0.0)
+            np.maximum(max_tan, tan_ang, out=max_tan)
+            hit_ridge = found & is_ridge[pos_safe]
+            if hit_ridge.any():
+                dist_ridge = np.where(hit_ridge, np.minimum(dist_ridge, d_km.astype(np.float32)), dist_ridge)
+        hor_deg[:, a_idx] = np.clip(np.degrees(np.arctan(max_tan)), 0.0, 85.0).astype(np.float32)
+
+    svf = np.mean(np.cos(np.radians(hor_deg)) ** 2, axis=1).astype(np.float32)
+    out = pd.DataFrame({"cell_id": cids, "sky_view_factor": svf, "dist_ridge_km": dist_ridge})
+    for a_idx, col_name in enumerate(HORIZON_COLS):
+        out[col_name] = hor_deg[:, a_idx]
+    return out
+
+
+def sun_on_cell_shaded(cells, azimuth, elevation):
+    """Direct sunlight on a cell's slopes (0-1), attenuated by cast mountain shadows when
+    `hor_n..hor_nw` horizon angles are present; falls back cleanly to `sun_on_cell` otherwise."""
+    base = sun_on_cell(cells, azimuth, elevation)
+    if not all(col in cells for col in HORIZON_COLS):
+        return base
+
+    az = np.asarray(azimuth, dtype=np.float64) % 360.0
+    el = np.asarray(elevation, dtype=np.float64)
+    sec = az / 45.0
+    i0 = np.floor(sec).astype(np.int64) % 8
+    i1 = (i0 + 1) % 8
+    frac = sec - np.floor(sec)
+
+    hor_mat = np.column_stack([np.asarray(cells[col], dtype=np.float64) for col in HORIZON_COLS])
+    idx = np.arange(len(hor_mat))
+    h0 = hor_mat[idx, i0]
+    h1 = hor_mat[idx, i1]
+    hor_deg = np.where(np.isfinite(h0) & np.isfinite(h1), (1.0 - frac) * h0 + frac * h1, 0.0)
+
+    # Smooth 2 deg penumbra ramp across sub-kilometre crest height variation.
+    t = np.clip((el - hor_deg + 1.0) / 2.0, 0.0, 1.0)
+    sunlit = t * t * (3.0 - 2.0 * t)
+    return np.where(el > 0.0, base * sunlit, 0.0)
+
+
+def bilinear_sample_2d(arr: np.ndarray, r: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """Fast vectorized bilinear interpolation on a 2D float32 raster."""
+    h, w = arr.shape
+    rc = np.clip(r, 0.0, h - 1.0001)
+    cc = np.clip(c, 0.0, w - 1.0001)
+    r0 = rc.astype(np.int32)
+    c0 = cc.astype(np.int32)
+    fr = (rc - r0).astype(np.float32)
+    fc = (cc - c0).astype(np.float32)
+    v00 = arr[r0, c0]
+    v01 = arr[r0, c0 + 1]
+    v10 = arr[r0 + 1, c0]
+    v11 = arr[r0 + 1, c0 + 1]
+    return (1.0 - fr) * ((1.0 - fc) * v00 + fc * v01) + fr * ((1.0 - fc) * v10 + fc * v11)
+
+
+def slope_sun_30m_with_shadows(
+    z_h: np.ndarray,
+    hp: int,
+    n_rows: int,
+    n_cols: int,
+    dy: float,
+    dx_med: float,
+    n_east: np.ndarray,
+    n_north: np.ndarray,
+    n_up: np.ndarray,
+    az_deg: float,
+    el_deg: float,
+) -> np.ndarray:
+    """Compute 30 m direct solar irradiance `cos(i)` masked by ray-marched cast terrain shadows."""
+    if el_deg <= 0.0:
+        return np.zeros((n_rows, n_cols), dtype=np.float32)
+
+    az = math.radians(az_deg)
+    el = math.radians(el_deg)
+    s_east = math.cos(el) * math.sin(az)
+    s_north = math.cos(el) * math.cos(az)
+    s_up = math.sin(el)
+
+    cos_i = np.clip(
+        n_east * s_east + n_north * s_north + n_up * s_up,
+        0.0,
+        1.0,
+    ).astype(np.float32)
+
+    z_disp = z_h[hp : hp + n_rows, hp : hp + n_cols]
+    z_max = float(np.max(z_h))
+    tan_el = math.tan(el)
+    max_dist_m = min((z_max - float(np.min(z_disp))) / max(tan_el, 0.12) + 90.0, hp * min(dy, dx_med) * 0.98)
+
+    d_near = np.arange(25.0, min(1400.0, max_dist_m), 25.0, dtype=np.float32)
+    d_far = np.arange(1400.0, max_dist_m + 1.0, 42.0, dtype=np.float32) if max_dist_m > 1400.0 else np.empty(0, np.float32)
+    dists = np.concatenate([d_near, d_far])
+
+    rr_base, cc_base = np.meshgrid(
+        np.arange(hp, hp + n_rows, dtype=np.float32),
+        np.arange(hp, hp + n_cols, dtype=np.float32),
+        indexing="ij",
+    )
+    dr_per_m = -math.cos(az) / dy
+    dc_per_m = math.sin(az) / dx_med
+
+    max_horizon_tan = np.full((n_rows, n_cols), -1e3, dtype=np.float32)
+    for d in dists:
+        z_remote = bilinear_sample_2d(z_h, rr_base + d * dr_per_m, cc_base + d * dc_per_m)
+        slope_tan = (z_remote - z_disp) / d
+        np.maximum(max_horizon_tan, slope_tan, out=max_horizon_tan)
+
+    penumbra = 0.014
+    t = np.clip((tan_el - max_horizon_tan + 0.5 * penumbra) / penumbra, 0.0, 1.0)
+    sunlit = (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+    return sunlit * cos_i

@@ -2,7 +2,7 @@
 
 How the parts of the project fit together: where the data comes from, how the database and the models are built, and how the API and the web page use them.
 
-**Interactive graph:** [pta.xcmeteo.com/graph/](https://pta.xcmeteo.com/graph/) maps the code and the docs as a graph (about 1,000 functions, files, tables and concepts, grouped into communities). Click a node to see its connections, or search for a function or a table.
+**Interactive graph:** [pta.xcmeteo.com/graph/](https://pta.xcmeteo.com/graph/) maps the code and the docs as a graph (about 1,500 functions, files, tables and concepts, grouped into communities). Click a node to see its connections, or search for a function or a table.
 
 ## Overview
 
@@ -31,6 +31,8 @@ flowchart LR
         task["Task model v1 (13)"]
         fcw["Forecast weights and<br/>verification (14, 16)"]
         task2["Task model v2: 1 h route<br/>+ pilot model (17)"]
+        rpe["Route planner backtest:<br/>A* & leg landouts (18)"]
+        thermal1["Thermal v1 + Landout<br/>risk model (19)"]
     end
 
     subgraph serve["Serving"]
@@ -59,9 +61,16 @@ flowchart LR
     truth --> task2
     labels --> task2
     fcw --> task2
+    task2 --> rpe
+    labels --> rpe
+    labels --> thermal1
+    terrain --> thermal1
+    weather --> thermal1
+    truth --> thermal1
     thermal -->|web data| web
+    thermal1 -->|compact landout_v1| api
     task2 -->|v2-slim task_model.json| web
-    task2 -->|api_bundle + pilot_fields| api
+    task2 -->|api_bundle + conformal bands| api
     fcw -->|hourly_qm| api
     om -->|live forecast| api
     web -->|POST /predict & /alternatives| api
@@ -77,10 +86,11 @@ flowchart TB
     igc["pta/igc.py<br/>IGC reader"]
     flight["pta/flight.py<br/>flight, climbs, glides"]
     grid["pta/grid.py<br/>global grid: chips and cells"]
-    terr["pta/terrain.py<br/>DEM, cell terrain, sun on slopes"]
+    terr["pta/terrain.py<br/>DEM, cell terrain, horizons,<br/>shaded sun on slopes"]
     truthp["pta/igc_truth.py<br/>thermal winds, glide winds, ceilings"]
     rwx["pta/route_weather.py<br/>1 h route weather, flight wind,<br/>MacCready kinematics, hourly QM"]
     lgbc["pta/lgb_compact.py<br/>pure-NumPy compact tree engine"]
+    s7fp["pta/s7f.py<br/>exact FAI S7F §7.2 optimizer"]
     rplan["pta/route_planner.py<br/>1 km A* thermal route, leg risk,<br/>alternative task search"]
 
     igc -.->|fixes| flight
@@ -90,6 +100,7 @@ flowchart TB
     rwx --> lgbc
     rwx --> rplan
     lgbc --> rplan
+    s7fp --> rplan
     terr --> rplan
 
     bf["scripts/build_flights.py"] --> igc
@@ -97,10 +108,15 @@ flowchart TB
     bt["scripts/build_terrain.py"] --> terr
     bc["scripts/build_crossings.py"] --> terr
     tm["scripts/thermal_model.py"] --> terr
+    tm1["scripts/thermal_model_v1.py"] --> terr
+    tm1 --> rwx
+    tm1 --> lgbc
     bit["scripts/build_igc_truth.py"] --> truthp
     bit --> flight
     bit --> terr
     tm2["scripts/task_model_v2.py"] --> rwx
+    erp["scripts/eval_route_planner.py"] --> rplan
+    erp --> s7fp
     era["scripts/era5*.py, task_model.py,<br/>forecast_*.py, wind_check.py"] --> grid
     era --> rwx
     fc["api/forecast.py"] --> grid
