@@ -1094,12 +1094,20 @@ function renderForecastResult() {
   const tHi = allHours.length ? Math.max(...allHours) + 0.25 : 4;
 
   const showRange = active.length >= 2 && minH != null && maxH != null && headH != null;
-  const timeRangeHtml = showRange
-    ? `<span class="range-txt">${hm(minH)} – ${hm(maxH)}</span>${rangeBar(minH!, maxH!, headH!, tLo, tHi)}`
+  const unc = lastForecast.uncertainty;
+  const covPct = Math.round((unc?.coverage ?? 0.7) * 100);
+  const timeBandHtml = unc?.winner_h
+    ? `<span class="unc-band" title="Calibrated ${covPct}% out-of-fold task-model uncertainty band">${covPct}% band: ${hm(unc.winner_h[0])} – ${hm(unc.winner_h[1])}</span>`
     : "";
-  const goalRangeHtml = active.length >= 2
-    ? `<span class="range-txt">${pct(minG)} – ${pct(maxG)}</span>${rangeBar(minG, maxG, headGoal, 0, 1)}`
+  const goalBandHtml = unc?.goal_share
+    ? `<span class="unc-band" title="Calibrated ${covPct}% out-of-fold task-model uncertainty band">${covPct}% band: ${pct(unc.goal_share[0])} – ${pct(unc.goal_share[1])}</span>`
     : "";
+  const timeRangeHtml = (showRange
+    ? `<span class="range-txt">Models: ${hm(minH)} – ${hm(maxH)}</span>${rangeBar(minH!, maxH!, headH!, tLo, tHi)}`
+    : "") + timeBandHtml;
+  const goalRangeHtml = (active.length >= 2
+    ? `<span class="range-txt">Models: ${pct(minG)} – ${pct(maxG)}</span>${rangeBar(minG, maxG, headGoal, 0, 1)}`
+    : "") + goalBandHtml;
 
   const label = isBlend
     ? `Blend (${fcBlendKind === "median" ? "median" : "mean"} of ${active.length} ${active.length === 1 ? "model" : "models"})`
@@ -1503,8 +1511,16 @@ async function runPredict() {
     const tw = modelTail(w);
     const isFlt = w.tail_lead_mean != null;
     const asSet = t.pred_kmh && t.km ? t.km / t.pred_kmh : null;
-    out.innerHTML = `<div class="whatif-out"><div><span class="lbl">Winner's time</span><b>${hm(j.winner_h)}</b></div>
-        <div><span class="lbl">In goal</span><b>${pct(j.goal_share)}</b></div></div>
+    const unc = j.uncertainty;
+    const covPct = Math.round((unc?.coverage ?? 0.7) * 100);
+    const eraTimeBand = unc?.winner_h && j.winner_h != null
+      ? `<span class="unc-band" title="Calibrated ${covPct}% out-of-fold uncertainty band">${covPct}% band: ${hm(unc.winner_h[0])} – ${hm(unc.winner_h[1])}</span>${rangeBar(unc.winner_h[0], unc.winner_h[1], j.winner_h, Math.max(0, unc.winner_h[0] - 0.3), unc.winner_h[1] + 0.3)}`
+      : "";
+    const eraGoalBand = unc?.goal_share
+      ? `<span class="unc-band" title="Calibrated ${covPct}% out-of-fold uncertainty band">${covPct}% band: ${pct(unc.goal_share[0])} – ${pct(unc.goal_share[1])}</span>${rangeBar(unc.goal_share[0], unc.goal_share[1], j.goal_share, 0, 1)}`
+      : "";
+    out.innerHTML = `<div class="whatif-out"><div><span class="lbl">Winner's time</span><b>${hm(j.winner_h)}</b>${eraTimeBand}</div>
+        <div><span class="lbl">In goal</span><b>${pct(j.goal_share)}</b>${eraGoalBand}</div></div>
       <p class="hint">With the weather and pilots of ${esc(t.date)}. For that day's task as it was set the model predicted ${hm(asSet)} and ${pct(t.pred_goal)}.
         ${j.ss_km} km speed section · boundary layer ${w.blh_mean == null ? "–" : Math.round(w.blh_mean)} m ·
         ${tw == null ? "–" : `${tw >= 0 ? "tailwind" : "headwind"} ${Math.abs(tw).toFixed(1)} m/s`} ${isFlt ? "at flight height" : "at 700 hPa"}${w.pred_core60_lead_mean != null ? ` · climb ~${w.pred_core60_lead_mean.toFixed(1)} m/s` : ""}${j.stopped_prob != null ? ` · stop risk ${pct(j.stopped_prob)}` : ""} ·

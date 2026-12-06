@@ -21,7 +21,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from api import app as app_mod, forecast as FC  # noqa: E402
-from pta import grid, lgb_compact as LC, route_planner as RP, route_weather as RW, terrain  # noqa: E402
+from pta import grid, lgb_compact as LC, route_planner as RP, route_weather as RW, s7f, terrain  # noqa: E402
+import eval_route_planner as ERP  # noqa: E402
 import export_task_v2_web as EX2  # noqa: E402
 from test_api_v2 import _build_mock_open_meteo_fetcher  # noqa: E402
 from test_task_v2 import _build_synthetic_db  # noqa: E402
@@ -244,6 +245,11 @@ def test_api_predict_with_astar_legs_and_alternatives_era5_and_forecast(tmp_path
         weather=app_mod.WeatherSpec(source="era5"),
     ))
     assert res_era["winner_kmh"] == pytest.approx(card0["pred_kmh"], abs=0.02)
+    assert res_era["uncertainty"] is not None
+    assert res_era["uncertainty"]["coverage"] == pytest.approx(0.70)
+    assert res_era["uncertainty"]["source"] == "conformal_oof"
+    assert res_era["uncertainty"]["goal_share"][0] <= res_era["goal_share"] <= res_era["uncertainty"]["goal_share"][1]
+    assert res_era["uncertainty"]["winner_h"][0] <= res_era["winner_h"] <= res_era["uncertainty"]["winner_h"][1]
     assert res_era["difficulty"] is not None and 0 <= res_era["difficulty"]["score"] <= 100
     assert len(res_era["legs"]) == 2
     assert res_era["legs"][0]["from_name"] == "Launch"
@@ -269,6 +275,7 @@ def test_api_predict_with_astar_legs_and_alternatives_era5_and_forecast(tmp_path
         weather=app_mod.WeatherSpec(source="forecast", date=tomorrow, models=["ecmwf_ifs", "gfs", "icon"]),
     ))
     assert len(res_fc["models"]) == 3
+    assert res_fc["uncertainty"] is not None and res_fc["uncertainty"]["source"] == "conformal_oof"
     assert res_fc["difficulty"] is not None
     assert len(res_fc["legs"]) == 2
     assert res_fc["astar_route"] is not None and res_fc["astar_route"]["nodes_expanded"] > 0
@@ -290,6 +297,9 @@ def test_api_predict_with_astar_legs_and_alternatives_era5_and_forecast(tmp_path
     for a in alt_era["alternatives"]:
         assert len(a["turnpoints"]) >= 2
         assert a["ss_km"] > 10.0
+        assert a["opt_route"] is not None and len(a["opt_route"]) == len(a["turnpoints"])
+        s7f_check = s7f.optimize_task_route(a["turnpoints"])
+        assert a["ss_km"] == pytest.approx(s7f_check["ss_km"], abs=0.1)
         assert a["winner_h"] is not None and a["winner_h"] > 0
         assert 0.0 <= a["goal_share"] <= 1.0
         assert a["summary"]
@@ -326,3 +336,149 @@ def test_api_predict_with_astar_legs_and_alternatives_era5_and_forecast(tmp_path
     assert alt_fc["source"] == "forecast"
     assert len(alt_fc["alternatives"]) >= 1
     assert all(a["shape"] == "out_and_return" for a in alt_fc["alternatives"])
+
+
+# ── 4. Exact FAI S7F §7.2 Optimizer, Chained Dynamic ETA & Empirical Backtest ─
+
+def test_s7f_optimizer_geodesy_and_rules():
+    """Verify WGS84 & FAI_SPHERE S7F cylinder optimization, TAKEOFF==SSS, separate ESS, and LINE goal."""
+    or_tps = [
+        {"name": "TO", "lat": 45.0, "lon": 6.0, "radius_m": 400, "type": "TAKEOFF"},
+        {"name": "SSS", "lat": 45.0, "lon": 6.0, "radius_m": 2000, "type": "SSS"},
+        {"name": "TP1", "lat": 45.28, "lon": 6.12, "radius_m": 1500, "type": ""},
+        {"name": "GOAL", "lat": 45.01, "lon": 6.04, "radius_m": 400, "type": ""},
+    ]
+    res = s7f.optimize_task_route(or_tps, goal_type="CYLINDER", earth="WGS84")
+    assert res["task_km"] > res["ss_km"] > 50.0
+    assert res["centres_km"] > res["task_km"]
+    assert len(res["route"]) == 4
+    # Distance from takeoff centre to SSS touchpoint must equal SSS radius (2000 m).
+    d_sss = s7f.distance_m((45.0, 6.0), tuple(res["route"][1]), earth="WGS84")
+    assert d_sss == pytest.approx(2000.0, abs=1.0)
+
+    # Separate ESS cylinder before goal shortens ss_km strictly below task_km.
+    ess_tps = [
+        {"lat": 19.06, "lon": -100.12, "radius_m": 400, "type": "TAKEOFF"},
+        {"lat": 19.08, "lon": -100.10, "radius_m": 3000, "type": "SSS"},
+        {"lat": 19.22, "lon": -100.01, "radius_m": 2000, "type": ""},
+        {"lat": 19.15, "lon": -100.25, "radius_m": 1000, "type": ""},
+        {"lat": 19.07, "lon": -100.14, "radius_m": 2000, "type": "ESS"},
+        {"lat": 19.05, "lon": -100.13, "radius_m": 400, "type": ""},
+    ]
+    res_ess = s7f.optimize_task_route(ess_tps)
+    assert res_ess["ss_km"] < res_ess["task_km"] - 1.5
+
+    # LINE goal locks the final touchpoint to the exact goal centre.
+    res_line = s7f.optimize_task_route(or_tps, goal_type="LINE", earth="FAI_SPHERE")
+    assert res_line["route"][-1] == [45.01, 6.04]
+
+
+def test_astar_chained_dynamic_eta_advances_after_headwind_leg():
+    """When leg 1 faces strong headwind, chained A* ETA must shift leg 2 to a later weather hour."""
+    pts = [
+        [45.00, 6.00, 400.0],
+        [45.28, 6.00, 400.0],  # ~31 km north
+        [45.00, 6.00, 400.0],  # ~31 km south back
+    ]
+    start_utc = pd.Timestamp("2025-07-01 12:00:00")
+    end_utc = pd.Timestamp("2025-07-01 17:00:00")
+    chips = grid.chips_in_box(44.85, 45.45, 5.75, 6.30)
+    hours = pd.date_range("2025-07-01 11:00", "2025-07-01 18:00", freq="h")
+
+    def _run_with_v_wind(v_wind: float):
+        s_rows, lv_rows = [], []
+        for cid in chips:
+            for h in hours:
+                s_rows.append({
+                    "chip_id": int(cid), "time": h, "blh_m": 1800.0, "cloud_base_m": 2200.0,
+                    "cape": 150.0, "cin": 10.0, "sensible_heat_wm2": 200.0, "latent_heat_wm2": 60.0,
+                    "sunshine_wm2": 700.0, "cloud_total": 0.1, "cloud_low": 0.05, "rain_mmh": 0.0,
+                    "t2m_c": 24.0, "dewpoint_c": 10.0, "u10": 0.0, "v10": v_wind * 0.5,
+                    "u100": 0.0, "v100": v_wind, "gust10": abs(v_wind) + 2.0,
+                })
+                lv_rows.append({
+                    "chip_id": int(cid), "time": h,
+                    "u_925": 0.0, "v_925": v_wind, "z_925": 800.0, "t_925": 20.0,
+                    "u_850": 0.0, "v_850": v_wind, "z_850": 1500.0, "t_850": 14.0, "rh_850": 45.0,
+                    "u_700": 0.0, "v_700": v_wind, "z_700": 3100.0, "t_700": 3.0, "rh_700": 40.0,
+                    "u_600": 0.0, "v_600": v_wind, "z_600": 4300.0, "t_600": -5.0,
+                    "u_500": 0.0, "v_500": v_wind, "z_500": 5600.0, "t_500": -14.0,
+                })
+        tables = {
+            "single": pd.DataFrame(s_rows),
+            "levels": pd.DataFrame(lv_rows),
+            "extra": None,
+            "static": pd.DataFrame({"chip_id": chips, "ground_m": 500.0}),
+            "elev": pd.DataFrame({"chip_id": chips, "route_elev": 600.0}),
+            "cells": None,
+            "land": None,
+        }
+        sub = {
+            "sub_core60": {"features": ["wstar_rad"], "trees": [1.5]},
+            "sub_ceiling": {"features": ["blh_m"], "trees": [0.0]},
+            "sub_climb_prob": {"features": ["agl_in"], "trees": [0.2], "sigmoid": True},
+        }
+        return RP.plan_astar_route(pts, start_utc, end_utc, tables, sub, glider_class="CCC")
+
+    # v_wind = -6.0 m/s -> strong headwind on northbound leg 1 -> much later ETA on leg 2 than v_wind = +6.0 m/s
+    res_head = _run_with_v_wind(-6.0)
+    res_tail = _run_with_v_wind(+6.0)
+    assert res_head is not None and res_tail is not None
+    assert len(res_head["leg_etas_utc"]) == 2
+    assert pd.Timestamp(res_head["leg_etas_utc"][1]) > pd.Timestamp(res_tail["leg_etas_utc"][1])
+
+
+def test_eval_route_planner_backtest_end_to_end(tmp_path: Path):
+    """End-to-end verification of `scripts/eval_route_planner.py` on synthetic flights, fixes, and landings."""
+    db = tmp_path / "db"
+    _build_synthetic_db(db)
+
+    tasks = pd.read_parquet(db / "tasks.parquet")
+    res = pd.read_parquet(db / "results.parquet")
+    tp = pd.read_parquet(db / "turnpoints.parquet")
+    valid_tasks = tasks[~tasks["stopped"]]
+
+    # Create synthetic flights, 5 s fixes along the route, and landouts concentrated on leg 2.
+    (db / "fixes").mkdir(parents=True, exist_ok=True)
+    fl_rows, ld_rows = [], []
+    for tk in valid_tasks["task_key"]:
+        g_tp = tp[tp["task_key"] == tk].sort_values("seq")
+        la0, lo0 = float(g_tp.iloc[0]["lat"]), float(g_tp.iloc[0]["lon"])
+        la1, lo1 = float(g_tp.iloc[1]["lat"]), float(g_tp.iloc[1]["lon"])
+        la2, lo2 = float(g_tp.iloc[2]["lat"]), float(g_tp.iloc[2]["lon"])
+
+        g_res = res[res["task_key"] == tk]
+        fix_rows = []
+        for idx, r in enumerate(g_res.itertuples(index=False)):
+            tid = f"{tk}-fl{idx}"
+            fl_rows.append({
+                "track_id": tid, "task_key": tk, "result_id": r.result_id,
+                "error": None, "same_flight_as": None,
+            })
+            if r.status == "goal":
+                for step in range(25):
+                    f = step / 24.0
+                    la = la0 + f * (la1 - la0) if f < 0.5 else la1 + (f - 0.5) * 2 * (la2 - la1)
+                    lo = lo0 + f * (lo1 - lo0) if f < 0.5 else lo1 + (f - 0.5) * 2 * (lo2 - lo1)
+                    fix_rows.append({"track_id": tid, "lat": la, "lon": lo, "circling": False})
+            elif r.status == "lo":
+                # Land out mid-way along leg 2 (far from takeoff)
+                ld_rows.append({
+                    "track_id": tid, "task_key": tk, "result_id": r.result_id,
+                    "lat": 0.5 * (la1 + la2), "lon": 0.5 * (lo1 + lo2), "is_drive": False,
+                })
+        if fix_rows:
+            pd.DataFrame(fix_rows).to_parquet(db / "fixes" / f"{tk.replace(':', '_')}.parquet", index=False)
+
+    pd.DataFrame(fl_rows).to_parquet(db / "flights.parquet", index=False)
+    pd.DataFrame(ld_rows).to_parquet(db / "landings.parquet", index=False)
+
+    metrics = ERP.evaluate_route_planner(db, max_tasks=6, top_k_leaders=5, seed=7)
+    out = db / "models" / "route_planner_eval"
+    assert (out / "metrics.json").exists()
+    assert (out / "task_astar_eval.parquet").exists()
+    assert (out / "leg_landout_eval.parquet").exists()
+    assert (out / "paired_bootstrap.csv").exists()
+    assert metrics["tasks_evaluated"] >= 4
+    assert metrics["astar_geometry"]["overall"]["tasks_with_fixes"] >= 4
+    assert metrics["leg_risk"]["legs"] >= 8

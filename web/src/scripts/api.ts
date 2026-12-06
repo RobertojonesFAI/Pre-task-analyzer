@@ -79,6 +79,7 @@ export type LegDiagnostic = {
   pack_usable_min_m: number | null;
   p_climb_low: number | null;
   p_climb_cruise: number | null;
+  pred_landout_prob?: number | null;
   lee_share: number | null;
   rain_max_mmh: number | null;
   mc_lead_min: number;
@@ -111,6 +112,16 @@ export type AStarRoute = {
   mean_p_climb_cruise: number;
   nodes_expanded: number;
   corridor_cells: number;
+  leg_etas_utc?: string[];
+};
+
+export type UncertaintyBand = {
+  coverage: number;
+  source: string;
+  winner_h: [number, number] | null;
+  winner_h_90?: [number, number] | null;
+  goal_share: [number, number];
+  goal_share_90?: [number, number];
 };
 
 export type AlternativeTurnpoint = {
@@ -127,6 +138,7 @@ export type AlternativeTask = {
   source: string;
   shape: string;
   turnpoints: AlternativeTurnpoint[];
+  opt_route?: [number, number][] | null;
   ss_km: number;
   route_km: number;
   winner_kmh: number;
@@ -163,6 +175,7 @@ export type Prediction = {
   winner_h: number | null;
   goal_share: number;
   stopped_prob?: number | null;
+  uncertainty?: UncertaintyBand | null;
   difficulty?: DifficultyInfo | null;
   legs?: LegDiagnostic[];
   astar_route?: AStarRoute | null;

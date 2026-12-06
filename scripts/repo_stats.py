@@ -121,7 +121,7 @@ def collect(db):
     g = read(db / "result_gliders.parquet", ["glider_class", "class_source", "harness_key"])
     if len(g):
         s["glider_classes"] = {k: round(v, 4) for k, v in g["glider_class"].value_counts(normalize=True).items()}
-        s["glider_class_found"] = round(float((g["class_source"] != "unknown").mean()), 4)
+        s["glider_class_found"] = round(float((g["class_source"] != "unknown").mean()), 4) if "class_source" in g else 1.0
         s["harness_written"] = round(float((g["harness_key"].fillna("") != "").mean()), 4) if "harness_key" in g else None
     pr = read(db / "pilot_ratings.parquet", ["rating", "tasks"])
     if len(pr):
@@ -129,13 +129,58 @@ def collect(db):
                         "min": round(float(pr["rating"].min())), "median": round(float(pr["rating"].median())),
                         "max": round(float(pr["rating"].max()))}
     models = {}
-    for name, f in (("thermal_v0", "metrics.json"), ("task_v0", "metrics.json"), ("wind_check", "summary.json")):
+    for name, f in (
+        ("thermal_v0", "metrics.json"),
+        ("thermal_v1", "metrics.json"),
+        ("task_v0", "metrics.json"),
+        ("task_v1", "metrics.json"),
+        ("task_v2", "metrics.json"),
+        ("route_planner_eval", "metrics.json"),
+        ("wind_check", "summary.json"),
+    ):
         p = db / "models" / name / f
         if p.exists():
-            m = json.loads(p.read_text())
+            m = json.loads(p.read_text(encoding="utf-8"))
             if name == "thermal_v0":
                 m = {"climb": m.get("climb"), "climb_rate": m.get("climb_rate"), "ceiling": m.get("ceiling"), "rows": m.get("rows")}
+            elif name == "thermal_v1":
+                m = {
+                    "rows": m.get("rows"),
+                    "sites": m.get("sites"),
+                    "climb": m.get("climb"),
+                    "landout": {k: {"raw": v.get("raw"), "calibrated": v.get("calibrated")} for k, v in (m.get("landout") or {}).items()},
+                    "truth_heads": m.get("truth_heads"),
+                }
+            elif name == "task_v2":
+                splits = {}
+                for sp_name, sp_val in (m.get("splits") or {}).items():
+                    st = (sp_val or {}).get("stages") or {}
+                    splits[sp_name] = {k: st[k] for k in ("M0_baseline_strict", "M1_task_v1_strict", "M4_slim", "M5_slim_blend", "M5_blend") if k in st}
+                m = {"splits": splits, "stopped": m.get("stopped")}
             models[name] = m
+
+    fc_v2_scores = db / "models" / "forecast_multivar_eval" / "task_v2" / "task_v2_e2e_scores.csv"
+    if fc_v2_scores.exists():
+        try:
+            sc = pd.read_csv(fc_v2_scores)
+            models["forecast_task_v2"] = sc.to_dict(orient="records")[:20]
+        except Exception:
+            pass
+
+    truth_dir = db / "truth"
+    if truth_dir.exists():
+        truth_info = {}
+        for tname in ("truth_flights", "truth_thermals", "truth_wind_groups", "truth_glide_wind",
+                      "truth_ceiling", "truth_climb_groups", "truth_tasks"):
+            n = rows(truth_dir / f"{tname}.parquet")
+            if n is not None:
+                truth_info[tname] = n
+        audit_p = truth_dir / "audit_1hz_vs_5s.json"
+        if audit_p.exists():
+            truth_info["audit_1hz_vs_5s"] = json.loads(audit_p.read_text(encoding="utf-8"))
+        if truth_info:
+            s["truth"] = truth_info
+
     s["models"] = models
     return s
 
@@ -283,15 +328,40 @@ def markdown(s, sites, n_cells):
     if s.get("ratings"):
         r = s["ratings"]
         lines += ["", f"Pilot ratings: {r['pilots']:,} pilots ({r['with_20_tasks']:,} with 20+ tasks), from {r['min']} to {r['max']} (median {r['median']})."]
+    if s.get("truth"):
+        tr = s["truth"]
+        lines += ["", "## IGC atmospheric truth (notebook 15)", "", "| Table | Rows |", "|---|---|"]
+        for k, v in tr.items():
+            if isinstance(v, (int, np.integer)):
+                lines += [f"| `{k}` | {v:,} |"]
+        audit = tr.get("audit_1hz_vs_5s")
+        if isinstance(audit, dict) and audit.get("verdict"):
+            lines += ["", f"1 Hz vs 5 s sensor audit verdict: `{audit['verdict']}`."]
+
     m = s.get("models", {})
     if m:
         lines += ["", "## Models (latest run)", ""]
         th = m.get("thermal_v0") or {}
         if th.get("climb"):
-            lines += ["Thermal model, chance of finding a climb when crossing a cell, scored on sites left out:", "",
+            lines += ["Thermal model v0, chance of finding a climb when crossing a cell, scored on sites left out:", "",
                       "| Features | AUC | Log-loss skill |", "|---|---|---|"]
             lines += [f"| {k} | {v['auc']:.3f} | {v['log_loss_skill']:+.1%} |" for k, v in th["climb"].items()]
             lines += [""]
+        th1 = m.get("thermal_v1") or {}
+        if th1.get("climb"):
+            lines += ["Thermal model v1 (1 h levels, cast shadows, upwind trigger, site-balanced CV):", "",
+                      "| Stage | AUC (all) | AUC (searching) | Log-loss skill |", "|---|---|---|---|"]
+            for k, v in th1["climb"].items():
+                a_all = (v.get("all") or {}).get("auc")
+                a_sr = (v.get("searching") or {}).get("auc")
+                sk = (v.get("all") or {}).get("log_loss_skill")
+                if a_all is not None:
+                    lines += [f"| `{k}` | {a_all:.3f} | {f'{a_sr:.3f}' if a_sr is not None else '–'} | {sk:+.1%} |"]
+            lines += [""]
+        lo1 = (th1.get("landout") or {}).get("landout_fc") or {}
+        if lo1.get("calibrated"):
+            c_lo = lo1["calibrated"]
+            lines += [f"Landout risk model (`landout_fc`, calibrated, held-out sites): AUC **{c_lo['auc']:.3f}**, Brier {c_lo['brier']:.4f}, skill {c_lo['log_loss_skill']:+.1%}.", ""]
         tk = m.get("task_v0") or {}
         if tk:
             lines += ["Task baseline without weather (mean absolute error):", "", "| Target and split | Model | Median of all tasks |", "|---|---|---|"]
@@ -300,6 +370,31 @@ def markdown(s, sites, n_cells):
                 f2 = (lambda x: f"{x:.1f}{unit}") if unit else (lambda x: f"{100 * x:.1f} points")
                 lines += [f"| {k.replace('|', ', ')} | {f2(v['mae'])} | {f2(v['rule_overall_median'])} |"]
             lines += [""]
+        t2 = m.get("task_v2") or {}
+        if t2.get("splits"):
+            lines += ["Task model v2 (`v2_slim`, 1 h route weather + thermal sub-models + pilot goal blend):", "",
+                      "| Split | Stage | Winner time MAE | Within 15 min | Goal share MAE |", "|---|---|---|---|---|"]
+            for sp_name, stages in t2["splits"].items():
+                for st_name, vals in stages.items():
+                    wt = vals.get("winner_time_mae_min")
+                    w15 = vals.get("within_15_min")
+                    gs = vals.get("goal_share_mae_pts")
+                    if wt is not None and gs is not None:
+                        lines += [f"| {sp_name} | `{st_name}` | {wt:.2f} min | {f'{100 * w15:.1f}%' if w15 is not None else '–'} | {gs:.2f} pts |"]
+            st_m = t2.get("stopped") or {}
+            if st_m.get("auc") is not None:
+                lines += ["", f"Stopped-task risk (`P(stopped)`): AUC **{st_m['auc']:.3f}**, Brier {st_m.get('brier', 0):.4f}."]
+            lines += [""]
+        rpe = m.get("route_planner_eval") or {}
+        if rpe.get("tasks_evaluated"):
+            geom = (rpe.get("astar_geometry") or {}).get("overall") or {}
+            lr = rpe.get("leg_risk") or {}
+            lines += [
+                f"Route planner backtest ({rpe['tasks_evaluated']} tasks): "
+                f"A* median distance to leaders {geom.get('astar_med_dist_km', '–')} km vs straight {geom.get('straight_med_dist_km', '–')} km; "
+                f"leg risk vs landout share Spearman {lr.get('spearman_risk_vs_landout_share', '–')}.",
+                "",
+            ]
         wc = (m.get("wind_check") or {}).get("bands")
         if wc:
             lines += ["Wind pilots measured vs ERA5 at the same height:", "", "| Band | Groups | Direction error | Within 30° | Speed correlation |", "|---|---|---|---|---|"]

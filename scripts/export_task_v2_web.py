@@ -94,6 +94,91 @@ def _web_metrics_format(v2_metrics: dict[str, Any]) -> dict[str, Any]:
     return web_m
 
 
+def compute_conformal_uncertainty(
+    w: pd.DataFrame,
+    fc_scores_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compute split-conformal OOF residual quantiles (`P15–P85` / 70% and `P05–P95` / 90%)
+    for winner's time and goal share on `M5_slim_blend`, with forecast inflation scaling."""
+    out: dict[str, Any] = {"coverage_default": 0.70}
+
+    # Winner time OOF residuals (actual_h - pred_h) on tasks with both actual and OOF predicted speed
+    ok_t = (
+        w["winner_h"].notna()
+        & w["pred_winner_kmh"].notna()
+        & w["ss_km"].notna()
+        & (w["pred_winner_kmh"] > 1.0)
+        & (w["winner_h"] > 0.1)
+    )
+    era5_u: dict[str, Any] = {}
+    if int(ok_t.sum()) >= 15:
+        pred_h = (w.loc[ok_t, "ss_km"] / w.loc[ok_t, "pred_winner_kmh"]).to_numpy(dtype=np.float64)
+        act_h = w.loc[ok_t, "winner_h"].to_numpy(dtype=np.float64)
+        res_min = (act_h - pred_h) * 60.0
+        res_rel = (act_h - pred_h) / np.maximum(pred_h, 0.4)
+        era5_u.update({
+            "n_time": int(len(res_min)),
+            "time_mae_min": round(float(np.mean(np.abs(res_min))), 2),
+            "time_min_q15": round(float(np.quantile(res_min, 0.15)), 2),
+            "time_min_q85": round(float(np.quantile(res_min, 0.85)), 2),
+            "time_min_q05": round(float(np.quantile(res_min, 0.05)), 2),
+            "time_min_q95": round(float(np.quantile(res_min, 0.95)), 2),
+            "time_rel_q15": round(float(np.quantile(res_rel, 0.15)), 4),
+            "time_rel_q85": round(float(np.quantile(res_rel, 0.85)), 4),
+            "time_min_abs_q70": round(float(np.quantile(np.abs(res_min), 0.70)), 2),
+            "time_min_abs_q90": round(float(np.quantile(np.abs(res_min), 0.90)), 2),
+        })
+
+    ok_g = w["goal_share"].notna() & w["pred_goal_share"].notna()
+    if int(ok_g.sum()) >= 15:
+        res_g = (w.loc[ok_g, "goal_share"] - w.loc[ok_g, "pred_goal_share"]).to_numpy(dtype=np.float64)
+        era5_u.update({
+            "n_goal": int(len(res_g)),
+            "goal_mae": round(float(np.mean(np.abs(res_g))), 4),
+            "goal_q15": round(float(np.quantile(res_g, 0.15)), 4),
+            "goal_q85": round(float(np.quantile(res_g, 0.85)), 4),
+            "goal_q05": round(float(np.quantile(res_g, 0.05)), 4),
+            "goal_q95": round(float(np.quantile(res_g, 0.95)), 4),
+            "goal_abs_q70": round(float(np.quantile(np.abs(res_g), 0.70)), 4),
+            "goal_abs_q90": round(float(np.quantile(np.abs(res_g), 0.90)), 4),
+        })
+
+    # Empirical ERA5 -> Forecast uncertainty inflation ratio (from NB 17 paired 5-arch evaluation).
+    t_scale, g_scale = 1.04, 1.026
+    if fc_scores_path is not None and fc_scores_path.exists():
+        try:
+            sc = pd.read_csv(fc_scores_path)
+            if {"arch", "mode", "winner_time_mae_min", "goal_share_mae_pts"} <= set(sc.columns):
+                era_row = sc[(sc["arch"] == "v2_slim") & (sc["mode"] == "reanalysis")]
+                fc_row = sc[(sc["arch"] == "v2_slim") & (sc["mode"].isin(["hourly_qm", "feature_qm"]))]
+                if len(era_row) and len(fc_row):
+                    et = float(era_row["winner_time_mae_min"].iloc[0])
+                    ft = float(fc_row["winner_time_mae_min"].min())
+                    eg = float(era_row["goal_share_mae_pts"].iloc[0])
+                    fg = float(fc_row["goal_share_mae_pts"].min())
+                    if et > 0 and ft > 0:
+                        t_scale = float(np.clip(ft / et, 1.0, 1.35))
+                    if eg > 0 and fg > 0:
+                        g_scale = float(np.clip(fg / eg, 1.0, 1.35))
+        except Exception:
+            pass
+
+    fc_u: dict[str, Any] = {}
+    for k, v in era5_u.items():
+        if k.startswith("time_") and k != "n_time":
+            fc_u[k] = round(float(v) * t_scale, 4 if "rel" in k else 2)
+        elif k.startswith("goal_") and k != "n_goal":
+            fc_u[k] = round(float(v) * g_scale, 4)
+        else:
+            fc_u[k] = v
+    fc_u["time_scale_vs_era5"] = round(t_scale, 4)
+    fc_u["goal_scale_vs_era5"] = round(g_scale, 4)
+
+    out["era5"] = era5_u
+    out["forecast"] = fc_u
+    return out
+
+
 def export_all(
     db: Path,
     v2_dir: Path | None = None,
@@ -231,6 +316,8 @@ def export_all(
 
     blend_meta = meta.get("blend_weights") or {}
     w_slim_goal = float(blend_meta.get("blend_weight_slim_goal_task", 0.5))
+    fc_scores_p = db / "models" / "forecast_multivar_eval" / "task_v2" / "task_v2_e2e_scores.csv"
+    uncertainty_cfg = compute_conformal_uncertainty(w, fc_scores_path=fc_scores_p)
 
     api_bundle = {
         "version": "v2_slim",
@@ -246,6 +333,7 @@ def export_all(
         },
         "pilot_goal_calibration": meta.get("slim_pilot_goal_calibration"),
         "blend_weight_slim_goal_task": w_slim_goal,
+        "uncertainty": uncertainty_cfg,
         "forecast_calibration": {
             "recommended_qm_mode": rec_qm_mode,
             "recommended_apply": rec_qm_apply,

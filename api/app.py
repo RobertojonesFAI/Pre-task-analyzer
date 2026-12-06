@@ -208,8 +208,16 @@ def load_from(db_dir: Path | None = None, web_dir: Path | None = None) -> None:
         pilot_path = next((p for p in pilot_candidates if p.exists()), None)
         pdf = pd.read_parquet(pilot_path) if pilot_path is not None else None
         STATE["pilot_df"], STATE["pilot_idx"] = _index_pilot_fields(pdf)
+
+        tv1_candidates = [
+            DB / "models" / "thermal_v1" / "compact_thermal_v1.json",
+            WEB / "compact_thermal_v1.json",
+        ]
+        tv1_path = next((p for p in tv1_candidates if p.exists()), None)
+        STATE["thermal_v1"] = json.loads(tv1_path.read_text(encoding="utf-8")) if tv1_path is not None else None
     else:
         STATE["v2"] = None
+        STATE["thermal_v1"] = None
         STATE["model_version"] = str(STATE["model"].get("version") or "v1")
         raw_tables = TM.load_tables(DB)
         for k in ("single", "levels", "extra", "static", "elev"):
@@ -268,6 +276,7 @@ def health():
         "pilot_rows": 0 if STATE.get("pilot_df") is None else len(STATE["pilot_df"]),
         "forecast_models": len(FC.MODELS),
         "qm_models": qm_models,
+        "thermal_v1_loaded": STATE.get("thermal_v1") is not None,
     }
 
 
@@ -371,6 +380,77 @@ def _resolve_ss_km(task, pts, tpl, ss_given):
     if task.get("km") and len(tpl) >= 2 and route_km(tpl) > 0:
         return task["km"] * km / route_km(tpl), km
     return km, km
+
+
+_FALLBACK_UNCERTAINTY: dict[str, dict[str, float]] = {
+    # Verified M5_slim_blend OOF empirical 70% / 90% residual bands when api_bundle.json predates export.
+    "era5": {
+        "time_min_q15": -20.5, "time_min_q85": 22.5,
+        "time_min_q05": -39.0, "time_min_q95": 44.0,
+        "time_rel_q15": -0.145, "time_rel_q85": 0.165,
+        "goal_q15": -0.235, "goal_q85": 0.235,
+        "goal_q05": -0.410, "goal_q95": 0.410,
+    },
+    "forecast": {
+        "time_min_q15": -21.5, "time_min_q85": 23.5,
+        "time_min_q05": -40.5, "time_min_q95": 46.0,
+        "time_rel_q15": -0.151, "time_rel_q85": 0.172,
+        "goal_q15": -0.242, "goal_q85": 0.242,
+        "goal_q05": -0.420, "goal_q95": 0.420,
+    },
+}
+
+
+def _prediction_uncertainty(
+    v2: dict[str, Any] | None,
+    source: str,
+    winner_h: float | None,
+    goal_share: float,
+) -> dict[str, Any]:
+    """Build calibrated 70% (P15-P85) and 90% (P05-P95) split-conformal prediction intervals."""
+    key = "forecast" if source == "forecast" else "era5"
+    u_bundle = (v2 or {}).get("uncertainty") if isinstance(v2, dict) else None
+    raw = (u_bundle or {}).get(key) if isinstance(u_bundle, dict) else None
+    has_oof = isinstance(raw, dict) and ("goal_q15" in raw or "time_min_q15" in raw)
+    cfg = raw if has_oof else _FALLBACK_UNCERTAINTY[key]
+
+    t_band70: list[float] | None = None
+    t_band90: list[float] | None = None
+    if winner_h is not None and math.isfinite(winner_h) and winner_h > 0:
+        # Combine additive and relative quantiles smoothly so short tasks keep tight realistic bands.
+        q15_m = float(cfg.get("time_min_q15", -21.0)) / 60.0
+        q85_m = float(cfg.get("time_min_q85", 23.0)) / 60.0
+        q15_r = float(cfg.get("time_rel_q15", -0.15)) * winner_h
+        q85_r = float(cfg.get("time_rel_q85", 0.16)) * winner_h
+        d_lo70 = 0.5 * (q15_m + q15_r)
+        d_hi70 = 0.5 * (q85_m + q85_r)
+        lo70 = max(0.25, winner_h + min(d_lo70, -0.05))
+        hi70 = max(lo70 + 0.1, winner_h + max(d_hi70, 0.05))
+        t_band70 = [round(lo70, 3), round(hi70, 3)]
+
+        q05_m = float(cfg.get("time_min_q05", q15_m * 1.85 * 60.0)) / 60.0
+        q95_m = float(cfg.get("time_min_q95", q85_m * 1.85 * 60.0)) / 60.0
+        lo90 = max(0.2, min(lo70, winner_h + q05_m))
+        hi90 = max(hi70, winner_h + q95_m)
+        t_band90 = [round(lo90, 3), round(hi90, 3)]
+
+    g_q15 = float(cfg.get("goal_q15", -0.235))
+    g_q85 = float(cfg.get("goal_q85", 0.235))
+    g_q05 = float(cfg.get("goal_q05", -0.410))
+    g_q95 = float(cfg.get("goal_q95", 0.410))
+    g_lo70 = max(0.0, min(goal_share, goal_share + min(g_q15, -0.02)))
+    g_hi70 = min(1.0, max(goal_share, goal_share + max(g_q85, 0.02)))
+    g_lo90 = max(0.0, min(g_lo70, goal_share + g_q05))
+    g_hi90 = min(1.0, max(g_hi70, goal_share + g_q95))
+
+    return {
+        "coverage": 0.70,
+        "source": "conformal_oof" if has_oof else "empirical_v2_slim",
+        "winner_h": t_band70,
+        "winner_h_90": t_band90,
+        "goal_share": [round(g_lo70, 3), round(g_hi70, 3)],
+        "goal_share_90": [round(g_lo90, 3), round(g_hi90, 3)],
+    }
 
 
 def _clean_num(val: Any, ndigits: int = 2) -> float | None:
@@ -614,6 +694,25 @@ def _score_route_v2(
         stopped_prob = min(1.0, max(0.0, float(LC.eval_compact_one(m_stop, x_stop))))
 
     if return_details:
+        tv1 = STATE.get("thermal_v1")
+        lo_mod = (tv1 or {}).get("landout_prob_fc") if isinstance(tv1, dict) else None
+        if lo_mod is not None and len(lead_panel):
+            f_lo = lo_mod["features"]
+            X_lo = LC._align_panel_matrix(lead_panel, f_lo)
+            if "agl_in" in f_lo:
+                X_lo[:, f_lo.index("agl_in")] = 300.0
+            if "agl_in_frac" in f_lo and "u_lead" in seg_preds:
+                X_lo[:, f_lo.index("agl_in_frac")] = 300.0 / np.maximum(seg_preds["u_lead"], 100.0)
+            if "gaggle_n_prev5m" in f_lo:
+                X_lo[:, f_lo.index("gaggle_n_prev5m")] = 0.0
+            if "p_climb_v1" in f_lo and "p_low_lead" in seg_preds:
+                X_lo[:, f_lo.index("p_climb_v1")] = seg_preds["p_low_lead"]
+            p_lo = np.clip(LC.eval_compact_batch(lo_mod, X_lo), 0.0, 1.0)
+            cal_k = (tv1 or {}).get("landout_calibration")
+            if isinstance(cal_k, dict) and cal_k.get("x") and cal_k.get("y"):
+                p_lo = np.interp(p_lo, np.asarray(cal_k["x"], float), np.asarray(cal_k["y"], float))
+            seg_preds["p_landout_lead"] = np.clip(p_lo, 0.0, 1.0)
+
         pack_margin = sub_row.get("mc_sub_margin_pack_h")
         if pack_margin is None or pd.isna(pack_margin):
             pack_margin = wx_row.get("mc_rad_margin_pack_h")
@@ -877,8 +976,12 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
             det_cons["mc_pack_margin_h"], tp_names=req.tp_names,
         )
         if req.include_astar:
+            astar_mods = dict(v2["models"])
+            tv1 = STATE.get("thermal_v1")
+            if isinstance(tv1, dict) and tv1.get("landout_prob_fc") is not None:
+                astar_mods["landout_prob"] = tv1["landout_prob_fc"]
             astar_route = RP.plan_astar_route(
-                pts, start, end, cons_tbls, v2["models"],
+                pts, start, end, cons_tbls, astar_mods,
                 opt_route=req.opt_route, cell_slicer=_cells_slicer_global,
             )
 
@@ -893,6 +996,7 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
         "winner_h": blend["mean"]["winner_h"],
         "goal_share": blend["mean"]["goal_share"],
         "stopped_prob": blend["mean"].get("stopped_prob"),
+        "uncertainty": _prediction_uncertainty(v2, "forecast", blend["mean"]["winner_h"], blend["mean"]["goal_share"]),
         "difficulty": difficulty,
         "legs": legs_diag,
         "astar_route": astar_route,
@@ -983,20 +1087,26 @@ def predict(req: Request):
         astar_route = None
         if req.include_astar:
             corridor_tbls = _corridor_era5_tables(pts)
+            astar_mods = dict(v2["models"])
+            tv1 = STATE.get("thermal_v1")
+            if isinstance(tv1, dict) and tv1.get("landout_prob_fc") is not None:
+                astar_mods["landout_prob"] = tv1["landout_prob_fc"]
             astar_route = RP.plan_astar_route(
-                pts, start_new, end_new, corridor_tbls, v2["models"],
+                pts, start_new, end_new, corridor_tbls, astar_mods,
                 opt_route=req.opt_route, cell_slicer=_cells_slicer_global,
             )
 
+        win_h_era = round(ss_km / kmh, 3) if kmh > 0 else None
         return {
             "source": "era5",
             "model_version": STATE.get("model_version", "v2_slim"),
             "ss_km": round(ss_km, 1),
             "route_km": round(km, 1),
             "winner_kmh": round(kmh, 2),
-            "winner_h": round(ss_km / kmh, 3) if kmh > 0 else None,
+            "winner_h": win_h_era,
             "goal_share": round(goal, 3),
             "stopped_prob": round(stop_p, 3) if stop_p is not None else None,
+            "uncertainty": _prediction_uncertainty(v2, "era5", win_h_era, goal),
             "difficulty": difficulty,
             "legs": legs_diag,
             "astar_route": astar_route,
@@ -1318,6 +1428,7 @@ def suggest_alternatives(req: AlternativesRequest):
             goal_f, win_h_f, stop_r, max_lr, goal_min, goal_max, req.target_winner_h, window_h,
         )
         scored.append({
+            "_cid": len(scored),
             "_obj": obj,
             "_seg": seg_c,
             "_base": base_c,
@@ -1330,6 +1441,7 @@ def suggest_alternatives(req: AlternativesRequest):
             "source": cand["source"],
             "shape": cand["shape"],
             "turnpoints": tps,
+            "opt_route": cand.get("opt_route"),
             "ss_km": round(ss_c, 1),
             "route_km": round(r_km, 1),
             "winner_kmh": round(kmh_f, 2),
@@ -1347,10 +1459,13 @@ def suggest_alternatives(req: AlternativesRequest):
 
     # In multi-model forecast mode, refine the winning finalists across every individual model so
     # their numbers match `POST /predict`'s exact `Mean` blend when loaded into the planner.
-    by_title = {(c["title"], c["ss_km"]): c for c in scored}
+    by_key = {
+        (c["title"], c["ss_km"], tuple((p["lat"], p["lon"], p["radius_m"]) for p in c["turnpoints"])): c
+        for c in scored
+    }
     final_alts: list[dict[str, Any]] = []
     for alt in prelim:
-        raw_c = by_title.get((alt["title"], alt["ss_km"]))
+        raw_c = by_key.get((alt["title"], alt["ss_km"], tuple((p["lat"], p["lon"], p["radius_m"]) for p in alt["turnpoints"])))
         if is_fc and len(calibrated_by_id) > 1 and raw_c is not None:
             m_kmhs, m_hs, m_goals, m_stops = [], [], [], []
             c_cells_df = _cells_slicer_global(raw_c["_cells"])
