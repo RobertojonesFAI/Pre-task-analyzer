@@ -59,7 +59,7 @@ def tasks_table(db):
     t = t.merge(ev, on="event_key", how="left")
     t["date"] = pd.to_datetime(t["date"], errors="coerce")
     t = t.dropna(subset=["date", "site_id"])
-    doy = t["date"].dt.dayofyear.to_numpy()
+    doy = t["date"].dt.day_of_year.to_numpy()
     decl = 23.44 * np.sin(np.radians(360 / 365 * (doy - 81)))
     lat = np.radians(t["lat"].to_numpy(float))
     cos_h = np.clip(-np.tan(lat) * np.tan(np.radians(decl)), -1, 1)

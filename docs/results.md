@@ -180,7 +180,7 @@ Reading:
 - ECMWF IFS alone, raw, is as good as the 9-model blend with full QM on the tasks it covers. Every other single model is significantly worse than the blend, except AROME and HRDPS with full QM (fewer tasks, intervals include 0).
 - Shrinking the pillars by sample size barely moves the composite weights (still 8.5 to 18%), and HRDPS goes from 9.1% to 10.2%: its small samples pulled its poor wind and climb scores toward the median as much as its good task score. HRDPS's weight was never luck on a few tasks; the weights are nearly flat for every model, because the composite skill varies only from about 1.0 to 1.1.
 
-The live API blends raw forecasts (median or mean) and does not apply quantile mapping yet; `forecast_weights.json` was not changed.
+At the time of notebook 16, the live API still served `task_v1` on raw forecasts without quantile mapping (`forecast_weights.json` was left unchanged); live serving was subsequently upgraded to `v2_slim` with `hourly_qm` after the paired showdown of notebook 17 below.
 
 ## Task model v2: hourly route weather, slim set and pilot model (17)
 
