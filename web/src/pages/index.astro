@@ -55,6 +55,18 @@ import "../styles/global.css";
     </aside>
 
     <main class="map-wrap">
+      <div
+        class="panel-resizer"
+        id="panel-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize side panel"
+        aria-valuemin="280"
+        aria-valuemax="680"
+        aria-valuenow="340"
+        tabindex="0"
+        title="Drag to resize panel · double-click to reset"
+      ></div>
       <div id="map" aria-label="Map of sites and thermal cells"></div>
       <div class="legend" id="legend" hidden>
         <div class="legend-title" id="legend-title">Thermals found</div>

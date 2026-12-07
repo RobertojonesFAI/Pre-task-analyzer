@@ -228,7 +228,131 @@ function showTip(e: maplibregl.MapMouseEvent, html: string) {
   tip.style.transform = `translate(${x}px, ${y}px)`;
 }
 
+const PANEL_W_KEY = "pta.panelWidth";
+const PANEL_MIN = 280;
+const PANEL_DEFAULT = 340;
+const PANEL_MAX = 680;
+
+function maxPanelWidth(): number {
+  return Math.max(PANEL_MIN, Math.min(PANEL_MAX, Math.floor(window.innerWidth * 0.6)));
+}
+
+function clampPanelWidth(w: number): number {
+  return Math.round(Math.max(PANEL_MIN, Math.min(maxPanelWidth(), w)));
+}
+
+function applyPanelWidth(w: number): number {
+  const clamped = clampPanelWidth(w);
+  document.documentElement.style.setProperty("--panel-w", `${clamped}px`);
+  const handle = document.getElementById("panel-resizer");
+  if (handle) {
+    handle.setAttribute("aria-valuenow", String(clamped));
+    handle.setAttribute("aria-valuemax", String(maxPanelWidth()));
+  }
+  return clamped;
+}
+
+function restorePanelWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem(PANEL_W_KEY));
+    if (Number.isFinite(raw) && raw >= PANEL_MIN) return applyPanelWidth(raw);
+  } catch { /* storage blocked */ }
+  return applyPanelWidth(PANEL_DEFAULT);
+}
+
+function initPanelResizer(map: maplibregl.Map) {
+  const handle = document.getElementById("panel-resizer");
+  const panel = document.getElementById("panel");
+  if (!handle || !panel) return;
+
+  let dragging = false;
+  let startX = 0;
+  let startW = PANEL_DEFAULT;
+  let curW = clampPanelWidth(panel.getBoundingClientRect().width || PANEL_DEFAULT);
+  let rafId = 0;
+
+  const scheduleResize = () => {
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      map.resize();
+    });
+  };
+
+  const persist = (w: number | null) => {
+    try {
+      if (w == null) localStorage.removeItem(PANEL_W_KEY);
+      else localStorage.setItem(PANEL_W_KEY, String(w));
+    } catch { /* storage blocked */ }
+  };
+
+  const setWidth = (w: number, save: boolean) => {
+    curW = applyPanelWidth(w);
+    if (save) persist(curW);
+    scheduleResize();
+  };
+
+  const finishDrag = (e?: PointerEvent) => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove("resizing");
+    handle.classList.remove("dragging");
+    if (e && handle.hasPointerCapture(e.pointerId)) {
+      try { handle.releasePointerCapture(e.pointerId); } catch { /* noop */ }
+    }
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    persist(curW);
+    map.resize();
+  };
+
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || window.innerWidth <= 760) return;
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    startW = panel.getBoundingClientRect().width || curW;
+    document.body.classList.add("resizing");
+    handle.classList.add("dragging");
+    try { handle.setPointerCapture(e.pointerId); } catch { /* noop */ }
+  });
+
+  handle.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    setWidth(startW + (e.clientX - startX), false);
+  });
+
+  handle.addEventListener("pointerup", finishDrag);
+  handle.addEventListener("pointercancel", finishDrag);
+
+  handle.addEventListener("dblclick", () => {
+    curW = applyPanelWidth(PANEL_DEFAULT);
+    persist(null);
+    map.resize();
+  });
+
+  handle.addEventListener("keydown", (e) => {
+    if (window.innerWidth <= 760) return;
+    const step = e.shiftKey ? 60 : 24;
+    if (e.key === "ArrowLeft") { e.preventDefault(); setWidth(curW - step, true); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); setWidth(curW + step, true); }
+    else if (e.key === "Home") { e.preventDefault(); setWidth(PANEL_MIN, true); }
+    else if (e.key === "End") { e.preventDefault(); setWidth(maxPanelWidth(), true); }
+    else if (e.key === "Enter" || e.key === "0") {
+      e.preventDefault();
+      curW = applyPanelWidth(PANEL_DEFAULT);
+      persist(null);
+      map.resize();
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (window.innerWidth <= 760) return;
+    curW = applyPanelWidth(curW);
+  });
+}
+
 export async function start() {
+  restorePanelWidth();
   const [summary, list] = await Promise.all([json<Summary>("/data/summary.json"), json<Site[]>("/data/sites.json")]);
   sites = (list || []).sort((a, b) => b.flights - a.flights);
   if (summary) {
@@ -251,6 +375,7 @@ export async function start() {
   const style = await fetch(STYLE).then((r) => (r.ok ? STYLE : FALLBACK)).catch(() => FALLBACK);
   const map = new maplibregl.Map({ container: "map", style, center: [10, 25], zoom: 1.6, attributionControl: { compact: true } });
   map.addControl(new maplibregl.NavigationControl({ showCompass: true, visualizePitch: true }), "top-right");
+  initPanelResizer(map);
 
   const fitAll = (duration: number) => {
     if (!sites.length) return;
