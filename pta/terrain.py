@@ -294,15 +294,16 @@ def cell_horizons(cells_df, max_dist_km: float = 15.0):
     return out
 
 
-def sun_on_cell_shaded(cells, azimuth, elevation):
-    """Direct sunlight on a cell's slopes (0-1), attenuated by cast mountain shadows when
-    `hor_n..hor_nw` horizon angles are present; falls back cleanly to `sun_on_cell` otherwise."""
-    base = sun_on_cell(cells, azimuth, elevation)
+def horizon_sunlit_factor(cells, azimuth, elevation):
+    """Smooth cast-shadow transmittance (0-1) from 8-azimuth horizon angles (`hor_n..hor_nw`).
+
+    Returns `1.0` wherever sun elevation > 0 when horizon columns are absent.
+    """
+    el = np.asarray(elevation, dtype=np.float64)
     if not all(col in cells for col in HORIZON_COLS):
-        return base
+        return np.where(el > 0.0, 1.0, 0.0)
 
     az = np.asarray(azimuth, dtype=np.float64) % 360.0
-    el = np.asarray(elevation, dtype=np.float64)
     sec = az / 45.0
     i0 = np.floor(sec).astype(np.int64) % 8
     i1 = (i0 + 1) % 8
@@ -317,7 +318,14 @@ def sun_on_cell_shaded(cells, azimuth, elevation):
     # Smooth 2 deg penumbra ramp across sub-kilometre crest height variation.
     t = np.clip((el - hor_deg + 1.0) / 2.0, 0.0, 1.0)
     sunlit = t * t * (3.0 - 2.0 * t)
-    return np.where(el > 0.0, base * sunlit, 0.0)
+    return np.where(el > 0.0, sunlit, 0.0)
+
+
+def sun_on_cell_shaded(cells, azimuth, elevation):
+    """Direct sunlight on a cell's slopes (0-1), attenuated by cast mountain shadows when
+    `hor_n..hor_nw` horizon angles are present; falls back cleanly to `sun_on_cell` otherwise."""
+    base = sun_on_cell(cells, azimuth, elevation)
+    return base * horizon_sunlit_factor(cells, azimuth, elevation)
 
 
 def bilinear_sample_2d(arr: np.ndarray, r: np.ndarray, c: np.ndarray) -> np.ndarray:
