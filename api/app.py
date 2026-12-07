@@ -694,24 +694,18 @@ def _score_route_v2(
         stopped_prob = min(1.0, max(0.0, float(LC.eval_compact_one(m_stop, x_stop))))
 
     if return_details:
-        tv1 = STATE.get("thermal_v1")
-        lo_mod = (tv1 or {}).get("landout_prob_fc") if isinstance(tv1, dict) else None
-        if lo_mod is not None and len(lead_panel):
-            f_lo = lo_mod["features"]
-            X_lo = LC._align_panel_matrix(lead_panel, f_lo)
-            if "agl_in" in f_lo:
-                X_lo[:, f_lo.index("agl_in")] = 300.0
-            if "agl_in_frac" in f_lo and "u_lead" in seg_preds:
-                X_lo[:, f_lo.index("agl_in_frac")] = 300.0 / np.maximum(seg_preds["u_lead"], 100.0)
-            if "gaggle_n_prev5m" in f_lo:
-                X_lo[:, f_lo.index("gaggle_n_prev5m")] = 0.0
-            if "p_climb_v1" in f_lo and "p_low_lead" in seg_preds:
-                X_lo[:, f_lo.index("p_climb_v1")] = seg_preds["p_low_lead"]
-            p_lo = np.clip(LC.eval_compact_batch(lo_mod, X_lo), 0.0, 1.0)
-            cal_k = (tv1 or {}).get("landout_calibration")
-            if isinstance(cal_k, dict) and cal_k.get("x") and cal_k.get("y"):
-                p_lo = np.interp(p_lo, np.asarray(cal_k["x"], float), np.asarray(cal_k["y"], float))
-            seg_preds["p_landout_lead"] = np.clip(p_lo, 0.0, 1.0)
+        sub_lo = _sub_models_with_landout(v2)
+        if sub_lo.get("landout_prob") is not None and len(lead_panel):
+            cells_ctx = _route_cells_halo(pts, pad_deg=0.10)
+            p_lo = RP.predict_landout_prob(
+                lead_panel,
+                sub_lo,
+                usable_m=seg_preds.get("u_lead"),
+                p_low=seg_preds.get("p_low_lead"),
+                cells_context=cells_ctx,
+            )
+            if p_lo is not None:
+                seg_preds["p_landout_lead"] = p_lo
 
         pack_margin = sub_row.get("mc_sub_margin_pack_h")
         if pack_margin is None or pd.isna(pack_margin):
@@ -726,15 +720,44 @@ def _score_route_v2(
     return kmh, goal, stopped_prob, wx_row, sub_row
 
 
+def _sub_models_with_landout(v2: dict[str, Any]) -> dict[str, Any]:
+    """Combine `v2` sub-models with optional calibrated Thermal v1 landout risk model."""
+    mods = dict(v2["models"])
+    tv1 = STATE.get("thermal_v1")
+    if isinstance(tv1, dict):
+        lo_mod = tv1.get("landout_prob_fc") or tv1.get("landout_prob")
+        if lo_mod is not None:
+            mods["landout_prob"] = lo_mod
+            if tv1.get("landout_calibration") is not None:
+                mods["landout_calibration"] = tv1["landout_calibration"]
+    return mods
+
+
 def _cells_slicer_global(cell_ids: set[int]) -> pd.DataFrame | None:
     return _slice_sorted_int(STATE["tables"].get("cells"), "cell_id", cell_ids)
 
 
-def _corridor_era5_tables(pts: list[list[float]]) -> dict[str, pd.DataFrame | None]:
-    """Slice ERA5 tables across the route bounding box padded by 0.25 deg so A* sees corridor weather."""
+def _route_cells_halo(pts: list[list[float]], pad_deg: float = 0.10) -> pd.DataFrame | None:
+    """Slice a ~10 km 1 km-cell neighborhood around the route for horizon/shadow features."""
+    cells_tbl = STATE.get("tables", {}).get("cells")
+    if cells_tbl is None or not len(cells_tbl) or not pts:
+        return None
     lats = [p[0] for p in pts]
     lons = [p[1] for p in pts]
-    chips = grid.chips_in_box(min(lats) - 0.25, max(lats) + 0.25, min(lons) - 0.25, max(lons) + 0.25)
+    return RP.slice_cells_box(
+        cells_tbl,
+        min(lats) - pad_deg,
+        max(lats) + pad_deg,
+        min(lons) - pad_deg,
+        max(lons) + pad_deg,
+    )
+
+
+def _corridor_era5_tables(pts: list[list[float]]) -> dict[str, pd.DataFrame | None]:
+    """Slice ERA5 tables across the route bounding box padded by 0.35 deg for bilinear corridor weather."""
+    lats = [p[0] for p in pts]
+    lons = [p[1] for p in pts]
+    chips = grid.chips_in_box(min(lats) - 0.35, max(lats) + 0.35, min(lons) - 0.35, max(lons) + 0.35)
     return _slice_tables(STATE["tables"], chips)
 
 
@@ -976,12 +999,8 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
             det_cons["mc_pack_margin_h"], tp_names=req.tp_names,
         )
         if req.include_astar:
-            astar_mods = dict(v2["models"])
-            tv1 = STATE.get("thermal_v1")
-            if isinstance(tv1, dict) and tv1.get("landout_prob_fc") is not None:
-                astar_mods["landout_prob"] = tv1["landout_prob_fc"]
             astar_route = RP.plan_astar_route(
-                pts, start, end, cons_tbls, astar_mods,
+                pts, start, end, cons_tbls, _sub_models_with_landout(v2),
                 opt_route=req.opt_route, cell_slicer=_cells_slicer_global,
             )
 
@@ -1087,12 +1106,8 @@ def predict(req: Request):
         astar_route = None
         if req.include_astar:
             corridor_tbls = _corridor_era5_tables(pts)
-            astar_mods = dict(v2["models"])
-            tv1 = STATE.get("thermal_v1")
-            if isinstance(tv1, dict) and tv1.get("landout_prob_fc") is not None:
-                astar_mods["landout_prob"] = tv1["landout_prob_fc"]
             astar_route = RP.plan_astar_route(
-                pts, start_new, end_new, corridor_tbls, astar_mods,
+                pts, start_new, end_new, corridor_tbls, _sub_models_with_landout(v2),
                 opt_route=req.opt_route, cell_slicer=_cells_slicer_global,
             )
 

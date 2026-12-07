@@ -99,7 +99,154 @@ def average_weather_tables(
     }
 
 
-# ── 2. Leg-by-Leg Diagnostics & Task Difficulty Index ────────────────────────
+# ── 2. Calibrated Landout Inference & Leg-by-Leg Diagnostics ─────────────────
+
+DEFAULT_LANDOUT_AGL_M = 200.0
+
+
+def slice_cells_box(
+    sorted_cells: pd.DataFrame | None,
+    lat_min: float,
+    lat_max: float,
+    lon_min: float,
+    lon_max: float,
+) -> pd.DataFrame | None:
+    """Fast O(n_rows * log N) bounding-box slice on a `cell_id`-sorted 1 km `cells` DataFrame."""
+    if sorted_cells is None or not len(sorted_cells) or "cell_id" not in sorted_cells.columns:
+        return sorted_cells.iloc[0:0] if sorted_cells is not None else None
+    r_lo, c_lo = grid.cell_rc(lat_min, lon_min)
+    r_hi, c_hi = grid.cell_rc(lat_max, lon_max)
+    r_lo, r_hi = int(min(r_lo, r_hi)), int(max(r_lo, r_hi))
+    c_lo, c_hi = int(min(c_lo, c_hi)), int(max(c_lo, c_hi))
+    arr = sorted_cells["cell_id"].to_numpy()
+    ranges: list[tuple[int, int]] = []
+    for r in range(r_lo, r_hi + 1):
+        id_lo = r * grid.CELL_COLS + c_lo
+        id_hi = r * grid.CELL_COLS + c_hi
+        lo = int(np.searchsorted(arr, id_lo, side="left"))
+        hi = int(np.searchsorted(arr, id_hi, side="right"))
+        if hi > lo:
+            if ranges and ranges[-1][1] == lo:
+                ranges[-1] = (ranges[-1][0], hi)
+            else:
+                ranges.append((lo, hi))
+    if not ranges:
+        return sorted_cells.iloc[0:0]
+    if len(ranges) == 1:
+        return sorted_cells.iloc[ranges[0][0]:ranges[0][1]]
+    return pd.concat([sorted_cells.iloc[lo:hi] for lo, hi in ranges], ignore_index=True)
+
+
+def predict_landout_prob(
+    panel: pd.DataFrame,
+    sub_models: dict[str, dict[str, Any] | None],
+    usable_m: np.ndarray | None = None,
+    p_low: np.ndarray | None = None,
+    agl_probe_m: float = DEFAULT_LANDOUT_AGL_M,
+    cells_context: pd.DataFrame | None = None,
+) -> np.ndarray | None:
+    """Evaluate calibrated Thermal v1 landout probability `P(landout | agl_in, cell, wx)` on a
+    segment or corridor panel, aligning all `LANDOUT_FC_FEATURES` aliases and applying saved
+    isotonic calibration knots consistently across API, A*, and backtests.
+    """
+    lo_mod = (sub_models or {}).get("landout_prob")
+    if lo_mod is None or not len(panel):
+        return None
+
+    n = len(panel)
+    f_lo: list[str] = list(lo_mod["features"])
+    need_set = set(f_lo)
+    work = pd.DataFrame(index=panel.index)
+    for col in f_lo:
+        if col in panel.columns:
+            work[col] = panel[col].to_numpy(dtype=np.float64, copy=False)
+
+    # Map route/corridor aliases expected by `LANDOUT_FC_FEATURES`.
+    if "upslope_flt" in need_set and "upslope_flt" not in work.columns and "seg_upslope" in panel.columns:
+        work["upslope_flt"] = panel["seg_upslope"].to_numpy(dtype=np.float64, copy=False)
+
+    # Resolve cell-level usable height (`usable_m`).
+    if usable_m is not None and len(usable_m) == n:
+        u_arr = np.asarray(usable_m, dtype=np.float64)
+    elif "cell_usable_m" in panel.columns:
+        u_arr = panel["cell_usable_m"].to_numpy(dtype=np.float64, copy=False)
+    elif "usable_m" in panel.columns:
+        u_arr = panel["usable_m"].to_numpy(dtype=np.float64, copy=False)
+    else:
+        u_arr = np.full(n, 900.0, dtype=np.float64)
+    u_safe = np.where(np.isfinite(u_arr), u_arr, 900.0)
+    if "usable_m" in need_set:
+        work["usable_m"] = u_safe
+
+    # Compute 1 km horizon angles, sky-view factor, ridge distance & cast-shadow attenuation when
+    # a surrounding cell neighborhood is available.
+    hor_df = None
+    want_hor = bool({"sky_view_factor", "dist_ridge_km", "sun_direct_shaded", "effective_solar_wm2"} & need_set)
+    if (
+        want_hor
+        and cells_context is not None
+        and len(cells_context) >= 16
+        and "cell_id" in panel.columns
+        and ("sky_view_factor" not in work.columns or "dist_ridge_km" not in work.columns or "sun_direct_shaded" not in work.columns)
+    ):
+        hor_all = terrain.cell_horizons(cells_context, max_dist_km=10.0)
+        if len(hor_all):
+            hor_df = pd.DataFrame({"cell_id": panel["cell_id"].to_numpy(dtype=np.int64)}).merge(
+                hor_all, on="cell_id", how="left",
+            )
+            if "sky_view_factor" in need_set and "sky_view_factor" not in work.columns:
+                work["sky_view_factor"] = hor_df["sky_view_factor"].to_numpy(dtype=np.float64)
+            if "dist_ridge_km" in need_set and "dist_ridge_km" not in work.columns:
+                work["dist_ridge_km"] = hor_df["dist_ridge_km"].to_numpy(dtype=np.float64)
+
+    # Shaded slope insolation (`sun_direct_shaded`) and effective solar flux (`effective_solar_wm2`).
+    if "sun_direct_shaded" in need_set and "sun_direct_shaded" not in work.columns:
+        if "sun_direct" in panel.columns:
+            base_sun = panel["sun_direct"].to_numpy(dtype=np.float64)
+            t_col = "time" if "time" in panel.columns else ("time_lead" if "time_lead" in panel.columns else None)
+            if hor_df is not None and t_col is not None and "lat" in panel.columns and "lon" in panel.columns:
+                t_arr = pd.to_datetime(panel[t_col]).to_numpy(dtype="datetime64[s]")
+                az, el = terrain.sun_position(
+                    panel["lat"].to_numpy(dtype=np.float64),
+                    panel["lon"].to_numpy(dtype=np.float64),
+                    t_arr,
+                )
+                work["sun_direct_shaded"] = base_sun * terrain.horizon_sunlit_factor(hor_df, az, el)
+                if "sun_elev" in need_set and "sun_elev" not in work.columns:
+                    work["sun_elev"] = el
+            else:
+                work["sun_direct_shaded"] = base_sun
+    if "effective_solar_wm2" in need_set and "effective_solar_wm2" not in work.columns:
+        sun_sh = work["sun_direct_shaded"].to_numpy(dtype=np.float64) if "sun_direct_shaded" in work.columns else (
+            panel["sun_direct"].to_numpy(dtype=np.float64) if "sun_direct" in panel.columns else np.full(n, np.nan)
+        )
+        sun_wm2 = panel["sunshine_wm2"].to_numpy(dtype=np.float64) if "sunshine_wm2" in panel.columns else np.full(n, np.nan)
+        el_deg = work["sun_elev"].to_numpy(dtype=np.float64) if "sun_elev" in work.columns else (
+            panel["sun_elev"].to_numpy(dtype=np.float64) if "sun_elev" in panel.columns else np.full(n, 35.0)
+        )
+        sin_el = np.maximum(np.sin(np.radians(np.maximum(el_deg, 0.0))), 0.15)
+        work["effective_solar_wm2"] = sun_wm2 * sun_sh / sin_el
+
+    if "agl_in" in need_set:
+        work["agl_in"] = float(agl_probe_m)
+    if "agl_in_frac" in need_set:
+        work["agl_in_frac"] = float(agl_probe_m) / np.maximum(u_safe, 100.0)
+    if "gaggle_n_prev5m" in need_set:
+        work["gaggle_n_prev5m"] = 0.0
+    if "p_climb_v1" in need_set and p_low is not None and len(p_low) == n:
+        work["p_climb_v1"] = np.asarray(p_low, dtype=np.float64)
+
+    X_lo = LC._align_panel_matrix(work, f_lo)
+    p_lo = np.clip(LC.eval_compact_batch(lo_mod, X_lo), 0.0, 1.0)
+
+    cal_k = (sub_models or {}).get("landout_calibration")
+    if isinstance(cal_k, dict) and cal_k.get("x") and cal_k.get("y"):
+        kx = np.asarray(cal_k["x"], dtype=np.float64)
+        ky = np.asarray(cal_k["y"], dtype=np.float64)
+        if len(kx) >= 2 and len(kx) == len(ky):
+            p_lo = np.interp(p_lo, kx, ky)
+    return np.clip(p_lo, 0.0, 1.0)
+
 
 def _difficulty_label(score: int) -> str:
     if score < 25:
@@ -198,6 +345,16 @@ def summarize_legs_and_difficulty(
         p_cr_mean = _wm(pcr_sub)
         pred_landout_prob = _wm(plo_sub)
 
+        ok_lo = np.isfinite(plo_sub)
+        if ok_lo.any():
+            p_clip = np.clip(plo_sub[ok_lo], 0.0, 0.999)
+            n_cycles = np.maximum(km_w[ok_lo], 0.1) / 5.0
+            cov_scale = leg_km / max(float(km_w[ok_lo].sum()), 1e-6)
+            log_surv = float(np.sum((n_cycles * cov_scale) * np.log1p(-p_clip)))
+            pred_landout_exposure = float(1.0 - math.exp(log_surv))
+        else:
+            pred_landout_exposure = float("nan")
+
         if "seg_upslope" in sub_l:
             ups = sub_l["seg_upslope"].to_numpy(dtype=np.float64)
             lee_mask = np.isfinite(ups) & (ups < -1.0) & np.isfinite(wflt_arr) & (wflt_arr >= 4.0)
@@ -287,12 +444,24 @@ def summarize_legs_and_difficulty(
                 reasons_scored.append((pts_g, f"Strong gusts ({gust_max:.1f} m/s)"))
         r_wx = min(15.0, r_wx)
 
-        risk_raw = r_wind + r_clear + r_lift + r_wx
-        if math.isfinite(pred_landout_prob):
-            r_lo = _clamp((pred_landout_prob - 0.08) / 0.42, 0.0, 1.0) * 100.0
-            risk_raw = 0.72 * risk_raw + 0.28 * r_lo
-            if pred_landout_prob >= 0.22:
-                reasons_scored.append((r_lo * 0.35, f"High landout risk ({int(round(pred_landout_prob * 100))}%)"))
+        if math.isfinite(pred_landout_exposure):
+            r_lo = 100.0 * _clamp(1.0 - math.exp(-2.5 * pred_landout_exposure), 0.0, 1.0)
+            s_wind = _clamp((-tail_ms - 4.5) / 4.5, 0.0, 1.0) * 45.0 if (math.isfinite(tail_ms) and tail_ms < -4.5) else 0.0
+            s_clear = (
+                _clamp((300.0 - max(clear_ref, 0.0)) / 250.0, 0.0, 1.0) * 45.0
+                if (math.isfinite(clear_ref) and clear_ref < 300.0)
+                else 0.0
+            )
+            s_rain = _clamp((rain_max - 0.4) / 2.0, 0.0, 1.0) * 35.0 if rain_max >= 0.4 else 0.0
+            s_lee = _clamp((lee_share - 0.35) / 0.45, 0.0, 1.0) * 20.0 if lee_share >= 0.35 else 0.0
+            r_phys_severe = min(100.0, s_wind + s_clear + s_rain + s_lee)
+            risk_raw = 0.78 * r_lo + 0.22 * r_phys_severe
+            if unflyable:
+                risk_raw = max(risk_raw, 65.0)
+            if pred_landout_exposure >= 0.20:
+                reasons_scored.append((r_lo * 0.45, f"Elevated landout exposure ({int(round(pred_landout_exposure * 100))}%)"))
+        else:
+            risk_raw = r_wind + r_clear + r_lift + r_wx
 
         risk_score = int(round(_clamp(risk_raw, 0.0, 100.0)))
         reasons_scored.sort(key=lambda x: x[0], reverse=True)
@@ -329,6 +498,7 @@ def summarize_legs_and_difficulty(
             "p_climb_low": _clean(p_low_mean, 3),
             "p_climb_cruise": _clean(p_cr_mean, 3),
             "pred_landout_prob": _clean(pred_landout_prob, 3),
+            "pred_landout_exposure": _clean(pred_landout_exposure, 3),
             "lee_share": _clean(lee_share, 2),
             "rain_max_mmh": _clean(rain_max, 1),
             "mc_lead_min": round(mc_lead_min, 1),
@@ -341,7 +511,7 @@ def summarize_legs_and_difficulty(
         })
 
     max_leg_risk = max((lg["risk_score"] for lg in legs_out), default=0)
-    if legs_out and max_leg_risk >= 35:
+    if legs_out and max_leg_risk >= 30:
         crux_i = max(range(len(legs_out)), key=lambda i: legs_out[i]["risk_score"])
         legs_out[crux_i]["is_crux"] = True
 
@@ -394,6 +564,151 @@ def _douglas_peucker(coords: list[list[float]], tol_km: float = 0.35) -> list[li
     return [coords[0], coords[-1]]
 
 
+def _bilinear_chip_weather(
+    lats: np.ndarray,
+    lons: np.ndarray,
+    leg_time: pd.Timestamp,
+    cos_lat: float,
+    tables: dict[str, pd.DataFrame | None],
+) -> pd.DataFrame:
+    """Bilinearly interpolate 0.25-deg ERA5 chip weather onto 1 km corridor nodes `(lats, lons)`.
+
+    Eliminates artificial 25 km step discontinuities across chip borders while gracefully
+    remapping any missing outer corner chip to the nearest available chip in `tables["single"]`.
+    """
+    n_nodes = len(lats)
+    lon_w = (lons - grid.LON0) % 360.0 + grid.LON0
+    fr = (lats - grid.LAT0) / grid.CHIP_DEG - 0.5
+    fc = (lon_w - grid.LON0) / grid.CHIP_DEG - 0.5
+    r0 = np.floor(fr).astype(np.int64)
+    c0 = np.floor(fc).astype(np.int64)
+    dr = np.clip(fr - r0, 0.0, 1.0)
+    dc = np.clip(fc - c0, 0.0, 1.0)
+    r1 = r0 + 1
+    c0_w = c0 % grid.CHIP_COLS
+    c1_w = (c0 + 1) % grid.CHIP_COLS
+
+    raw_corners = (
+        (r0 * grid.CHIP_COLS + c0_w, (1.0 - dr) * (1.0 - dc)),
+        (r0 * grid.CHIP_COLS + c1_w, (1.0 - dr) * dc),
+        (r1 * grid.CHIP_COLS + c0_w, dr * (1.0 - dc)),
+        (r1 * grid.CHIP_COLS + c1_w, dr * dc),
+    )
+
+    uniq_raw = np.unique(np.concatenate([c for c, _ in raw_corners]))
+    s_tbl = tables.get("single")
+    avail_chips = set(int(x) for x in s_tbl["chip_id"].unique()) if (s_tbl is not None and len(s_tbl)) else set()
+    chip_remap: dict[int, int] = {}
+    if avail_chips:
+        missing_c = [int(c) for c in uniq_raw if int(c) not in avail_chips]
+        if missing_c:
+            av_arr = np.array(sorted(avail_chips), dtype=np.int64)
+            av_la, av_lo = grid.chip_centre(av_arr)
+            for mc in missing_c:
+                mla, mlo = grid.chip_centre(mc)
+                d2 = (av_la - mla) ** 2 + ((av_lo - mlo) * cos_lat) ** 2
+                chip_remap[mc] = int(av_arr[int(np.argmin(d2))])
+
+    eff_corners: list[tuple[np.ndarray, np.ndarray]] = []
+    all_eff: list[np.ndarray] = []
+    for c_arr, w_arr in raw_corners:
+        if chip_remap:
+            c_eff = np.fromiter((chip_remap.get(int(c), int(c)) for c in c_arr), dtype=np.int64, count=n_nodes)
+        else:
+            c_eff = c_arr
+        eff_corners.append((c_eff, w_arr))
+        all_eff.append(c_eff)
+
+    uniq_eff = np.unique(np.concatenate(all_eff))
+    ct_need = pd.DataFrame({"chip_id": uniq_eff, "time": pd.Timestamp(leg_time)})
+    wx_ct, _ = RW._enrich_chip_hours(ct_need, tables)
+
+    chip_to_row = {int(c): i for i, c in enumerate(wx_ct["chip_id"].to_numpy(dtype=np.int64))}
+    corner_rows = [
+        (np.fromiter((chip_to_row.get(int(c), -1) for c in c_eff), dtype=np.int64, count=n_nodes), w_arr)
+        for c_eff, w_arr in eff_corners
+    ]
+
+    interp_cols: dict[str, np.ndarray] = {}
+    for col in wx_ct.columns:
+        if col in ("chip_id", "time"):
+            continue
+        if not pd.api.types.is_numeric_dtype(wx_ct[col]):
+            continue
+        vals = wx_ct[col].to_numpy(dtype=np.float64)
+        num = np.zeros(n_nodes, dtype=np.float64)
+        den = np.zeros(n_nodes, dtype=np.float64)
+        for r_idx, w_arr in corner_rows:
+            ok = r_idx >= 0
+            if not ok.any():
+                continue
+            v = np.where(ok, vals[np.where(ok, r_idx, 0)], np.nan)
+            fin = ok & np.isfinite(v)
+            if fin.any():
+                num += np.where(fin, w_arr * np.where(fin, v, 0.0), 0.0)
+                den += np.where(fin, w_arr, 0.0)
+        interp_cols[col] = np.where(den > 1e-9, num / np.where(den > 1e-9, den, 1.0), np.nan)
+
+    # Keep derived wind magnitudes & spreads vector-consistent with interpolated components.
+    if "u_flt" in interp_cols and "v_flt" in interp_cols:
+        interp_cols["wind_flt"] = np.hypot(interp_cols["u_flt"], interp_cols["v_flt"])
+    if "u10" in interp_cols and "v10" in interp_cols:
+        interp_cols["wind10"] = np.hypot(interp_cols["u10"], interp_cols["v10"])
+        if "u_flt" in interp_cols and "v_flt" in interp_cols:
+            interp_cols["shear_sfc_flt"] = np.hypot(
+                interp_cols["u_flt"] - interp_cols["u10"],
+                interp_cols["v_flt"] - interp_cols["v10"],
+            )
+    if "u100" in interp_cols and "v100" in interp_cols:
+        interp_cols["wind100"] = np.hypot(interp_cols["u100"], interp_cols["v100"])
+    if "eff_top_asl" in interp_cols and "route_elev" in interp_cols:
+        interp_cols["usable_m"] = interp_cols["eff_top_asl"] - interp_cols["route_elev"]
+    if "t2m_c" in interp_cols and "dewpoint_c" in interp_cols:
+        interp_cols["spread_c"] = interp_cols["t2m_c"] - interp_cols["dewpoint_c"]
+    return pd.DataFrame(interp_cols)
+
+
+def _smooth_corridor_field(
+    rr: np.ndarray,
+    cc: np.ndarray,
+    stride: int,
+    rc_to_idx: dict[tuple[int, int], int],
+    vals: np.ndarray,
+) -> np.ndarray:
+    """Gentle 3x3 weighted spatial filter on corridor nodes to damp 1 km ML pixel noise."""
+    n = len(vals)
+    num = np.zeros(n, dtype=np.float64)
+    den = np.zeros(n, dtype=np.float64)
+    kernel = (
+        (0, 0, 2.0),
+        (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+        (1, 1, 0.5), (1, -1, 0.5), (-1, 1, 0.5), (-1, -1, 0.5),
+    )
+    rr_l = rr.tolist()
+    cc_l = cc.tolist()
+    for dr, dc, w in kernel:
+        dr_s, dc_s = dr * stride, dc * stride
+        if dr_s == 0 and dc_s == 0:
+            fin = np.isfinite(vals)
+            num += np.where(fin, w * np.where(fin, vals, 0.0), 0.0)
+            den += np.where(fin, w, 0.0)
+            continue
+        nbr = np.fromiter(
+            (rc_to_idx.get((r + dr_s, c + dc_s), -1) for r, c in zip(rr_l, cc_l)),
+            dtype=np.int64,
+            count=n,
+        )
+        ok = nbr >= 0
+        if not ok.any():
+            continue
+        v = np.where(ok, vals[np.where(ok, nbr, 0)], np.nan)
+        fin = ok & np.isfinite(v)
+        if fin.any():
+            num += np.where(fin, w * np.where(fin, v, 0.0), 0.0)
+            den += np.where(fin, w, 0.0)
+    return np.where(den > 1e-9, num / np.where(den > 1e-9, den, 1.0), vals)
+
+
 def _build_corridor_cost_field(
     start_ll: tuple[float, float],
     goal_ll: tuple[float, float],
@@ -413,7 +728,7 @@ def _build_corridor_cost_field(
 
     mid_lat = 0.5 * (la0 + la1)
     cos_lat = max(math.cos(math.radians(mid_lat)), 0.15)
-    pad_km = _clamp(0.28 * leg_km, 7.0, 22.0)
+    pad_km = _clamp(0.22 * leg_km, 5.0, 16.0)
     dlat_pad = pad_km / 111.32
     dlon_pad = pad_km / (111.32 * cos_lat)
 
@@ -446,7 +761,6 @@ def _build_corridor_cost_field(
     lons = grid.LON0 + (cc + 0.5) * grid.CELL_DEG
 
     # Capsule filter: keep cells within `pad_km` of the straight leg segment (plus goal radius).
-    x0, y0 = 0.0, 0.0
     x1 = (lo1 - lo0) * 111.32 * cos_lat
     y1 = (la1 - la0) * 111.32
     px = (lons - lo0) * 111.32 * cos_lat
@@ -465,6 +779,7 @@ def _build_corridor_cost_field(
     cc = cc[keep]
     lats = lats[keep]
     lons = lons[keep]
+    dist_seg_kept = dist_seg[keep]
     n_nodes = len(rr)
     if n_nodes < 2:
         return None
@@ -472,37 +787,21 @@ def _build_corridor_cost_field(
     cell_ids = rr * grid.CELL_COLS + cc
     chip_ids = (rr // grid.CELLS_PER_CHIP) * grid.CHIP_COLS + (cc // grid.CELLS_PER_CHIP)
 
-    # Enrich unique corridor chips at `leg_time`. If an outer corridor chip is missing from forecast
-    # tables, map it to the nearest available chip in `tables["single"]` (zero extra Open-Meteo HTTP calls).
-    uniq_chips = np.unique(chip_ids)
-    s_tbl = tables.get("single")
-    avail_chips = set(int(x) for x in s_tbl["chip_id"].unique()) if (s_tbl is not None and len(s_tbl)) else set()
-    chip_remap: dict[int, int] = {}
-    if avail_chips:
-        missing_c = [int(c) for c in uniq_chips if int(c) not in avail_chips]
-        if missing_c:
-            av_arr = np.array(sorted(avail_chips), dtype=np.int64)
-            av_la, av_lo = grid.chip_centre(av_arr)
-            for mc in missing_c:
-                mla, mlo = grid.chip_centre(mc)
-                d2 = (av_la - mla) ** 2 + ((av_lo - mlo) * cos_lat) ** 2
-                chip_remap[mc] = int(av_arr[int(np.argmin(d2))])
-
-    eff_chips = np.array([chip_remap.get(int(c), int(c)) for c in chip_ids], dtype=np.int64)
-    ct_need = pd.DataFrame({
-        "chip_id": np.unique(eff_chips),
-        "time": pd.Timestamp(leg_time),
-    })
-    wx_ct, _ = RW._enrich_chip_hours(ct_need, tables)
-
-    panel = pd.DataFrame({
-        "cell_id": cell_ids,
-        "chip_id": eff_chips,
-        "lat": lats,
-        "lon": lons,
-        "time": pd.Timestamp(leg_time),
-    })
-    panel = panel.merge(wx_ct, on=["chip_id", "time"], how="left")
+    # Bilinearly interpolate 0.25-deg chip weather onto every 1 km node so flatlands have no chip-border cliffs.
+    wx_interp = _bilinear_chip_weather(lats, lons, leg_time, cos_lat, tables)
+    panel = pd.concat(
+        [
+            pd.DataFrame({
+                "cell_id": cell_ids,
+                "chip_id": chip_ids,
+                "lat": lats,
+                "lon": lons,
+                "time": pd.Timestamp(leg_time),
+            }),
+            wx_interp,
+        ],
+        axis=1,
+    )
 
     # Attach 1 km terrain & sun-on-slope features from `cells` table (via fast sorted slicer if provided).
     cells_df = cell_slicer(set(int(x) for x in cell_ids)) if cell_slicer is not None else tables.get("cells")
@@ -532,6 +831,11 @@ def _build_corridor_cost_field(
     if "solar_hour" not in panel:
         t_arr = np.full(n_nodes, np.datetime64(leg_time, "s"))
         panel["solar_hour"] = (((t_arr.astype(np.int64) % 86400) / 3600.0 + lons / 15.0) % 24.0).astype(np.float32)
+
+    # Precompute map `(row, col) -> compact node index` (reused for 3x3 smoothing & A*).
+    rc_to_idx = {(int(r), int(c)): i for i, (r, c) in enumerate(zip(rr, cc))}
+    start_idx = rc_to_idx[(r_s, c_s)]
+    goal_idx = rc_to_idx[(rg_snap, cg_snap)]
 
     # Vectorized sub-model evaluation across all corridor cells in one batch.
     c60_mod = sub_models.get("sub_core60")
@@ -576,8 +880,11 @@ def _build_corridor_cost_field(
             else:
                 p_cruise = np.clip(pr, 0.01, 0.99)
 
-    # Effective climb & still-air MacCready speed per corridor cell.
-    w_eff = np.clip(core60 * (0.60 + 0.40 * p_cruise), 0.25, 6.5)
+    p_low_s = _smooth_corridor_field(rr, cc, stride, rc_to_idx, p_low)
+    p_cruise_s = _smooth_corridor_field(rr, cc, stride, rc_to_idx, p_cruise)
+
+    # Effective climb & still-air MacCready speed per corridor cell (attenuated for 1 km ML uncertainty).
+    w_eff = np.clip(core60 * (0.82 + 0.18 * p_cruise_s), 0.25, 6.5)
     v_air = RW.maccready_air_xc_kmh(w_eff, glider_class=glider_class)
     v_air = np.where(np.isfinite(v_air), v_air, 22.0)
 
@@ -593,30 +900,20 @@ def _build_corridor_cost_field(
         6.0,
         np.where(usable < 350.0, 1.8 * ((350.0 - usable) / 350.0) ** 2, 0.0),
     )
-    pen_lee = np.where((upslope < -1.0) & (w_spd >= 4.0), 0.35 * np.minimum((-upslope - 1.0) / 4.0, 1.0), 0.0)
-    pen_low = 0.25 * np.maximum(0.0, 0.30 - p_low) / 0.30
-    pen_rain = 0.60 * np.minimum(np.maximum(rain, 0.0), 3.0)
-    pen_landout = np.zeros(n_nodes, dtype=np.float64)
-    lo_mod = sub_models.get("landout_prob")
-    if lo_mod is not None:
-        f_lo = lo_mod["features"]
-        X_lo = LC._align_panel_matrix(panel, f_lo)
-        if "agl_in" in f_lo:
-            X_lo[:, f_lo.index("agl_in")] = 300.0
-        if "agl_in_frac" in f_lo:
-            X_lo[:, f_lo.index("agl_in_frac")] = 300.0 / np.maximum(usable, 100.0)
-        if "gaggle_n_prev5m" in f_lo:
-            X_lo[:, f_lo.index("gaggle_n_prev5m")] = 0.0
-        if "p_climb_v1" in f_lo:
-            X_lo[:, f_lo.index("p_climb_v1")] = p_low
-        p_lo = np.clip(LC.eval_compact_batch(lo_mod, X_lo), 0.0, 1.0)
-        pen_landout = 1.40 * np.maximum(0.0, p_lo - 0.12)
-    risk_mult = 1.0 + pen_clear + pen_lee + pen_low + pen_rain + pen_landout
+    pen_lee = np.where((upslope < -1.0) & (w_spd >= 5.0), 0.22 * np.minimum((-upslope - 1.0) / 4.0, 1.0), 0.0)
+    pen_rain = 0.50 * np.minimum(np.maximum(rain, 0.0), 3.0)
+    pen_lat = 0.008 * np.maximum(0.0, dist_seg_kept - 1.5)
 
-    # Precompute map `(row, col) -> compact node index`.
-    rc_to_idx = {(int(r), int(c)): i for i, (r, c) in enumerate(zip(rr, cc))}
-    start_idx = rc_to_idx[(r_s, c_s)]
-    goal_idx = rc_to_idx[(rg_snap, cg_snap)]
+    p_lo = predict_landout_prob(panel, sub_models, usable_m=usable, p_low=p_low, cells_context=cells_df)
+    if p_lo is not None:
+        p_lo_s = _smooth_corridor_field(rr, cc, stride, rc_to_idx, p_lo)
+        pen_landout = 0.55 * np.maximum(0.0, p_lo_s - 0.08)
+        pen_low = np.zeros(n_nodes, dtype=np.float64)
+    else:
+        pen_landout = np.zeros(n_nodes, dtype=np.float64)
+        pen_low = 0.12 * np.maximum(0.0, 0.25 - p_low_s) / 0.25
+
+    risk_mult = 1.0 + pen_clear + pen_lee + pen_low + pen_rain + pen_landout + pen_lat
 
     return {
         "rr": rr,
@@ -769,25 +1066,49 @@ def _astar_single_leg(
 
     a_km, a_min, a_cost, a_c60, a_min_u, a_pcr = _eval_idx_sequence(path_idx)
 
-    # Build straight-line cell sequence from start_idx to reached for apples-to-apples physics comparison.
+    # Evaluate exact collinear straight-line physics from `start_idx` to `reached` using the same
+    # tangent-plane distance metric as A* edges (eliminates Manhattan staircase length inflation).
     la_s, lo_s = float(lats[start_idx]), float(lons[start_idx])
     la_e, lo_e = float(lats[reached]), float(lons[reached])
-    str_km_raw = float(RW.km_between(la_s, lo_s, la_e, lo_e))
-    n_steps = max(2, int(math.ceil(str_km_raw / max(stride * km_per_r, 0.8))))
-    straight_seq: list[int] = [start_idx]
-    for k in range(1, n_steps + 1):
-        frac = k / n_steps
-        qla = la_s + frac * (la_e - la_s)
-        qlo = lo_s + frac * (lo_e - lo_s)
-        rq, cq = grid.cell_rc(qla, qlo)
-        rq_s = int(rr[start_idx]) + int(round((int(rq) - int(rr[start_idx])) / stride)) * stride
-        cq_s = int(cc[start_idx]) + int(round((int(cq) - int(cc[start_idx])) / stride)) * stride
-        nid = rc_to_idx.get((rq_s, cq_s))
-        if nid is not None and nid != straight_seq[-1]:
-            straight_seq.append(nid)
-    if straight_seq[-1] != reached:
-        straight_seq.append(reached)
-    s_km, s_min, s_cost, s_c60, s_min_u, s_pcr = _eval_idx_sequence(straight_seq)
+    dx_str = (lo_e - lo_s) * 111.32 * cos_lat
+    dy_str = (la_e - la_s) * 111.32
+    s_km = math.hypot(dx_str, dy_str)
+    if s_km <= 1e-6:
+        s_km, s_min, s_cost = a_km, a_min, a_cost
+        s_min_u = float(field["usable"][start_idx])
+    else:
+        sb_str, cb_str = dx_str / s_km, dy_str / s_km
+        n_steps = max(4, int(math.ceil(s_km / max(0.5 * stride * km_per_r, 0.5))))
+        ds = s_km / n_steps
+        s_h = 0.0
+        s_cost_h = 0.0
+        s_min_u = float("inf")
+        rs0, cs0 = int(rr[start_idx]), int(cc[start_idx])
+        last_nid = start_idx
+        for k in range(n_steps):
+            frac = (k + 0.5) / n_steps
+            qla = la_s + frac * (la_e - la_s)
+            qlo = lo_s + frac * (lo_e - lo_s)
+            rq, cq = grid.cell_rc(qla, qlo)
+            rq_s = rs0 + int(round((int(rq) - rs0) / stride)) * stride
+            cq_s = cs0 + int(round((int(cq) - cs0) / stride)) * stride
+            nid = rc_to_idx.get((rq_s, cq_s), last_nid)
+            last_nid = nid
+            um = float(u_flt[nid])
+            vm = float(v_flt[nid])
+            ut = (um * sb_str + vm * cb_str) * 3.6
+            uc = abs(-um * cb_str + vm * sb_str) * 3.6
+            va = float(v_air[nid])
+            va_sq = va * va - uc * uc
+            vt = max(math.sqrt(va_sq) + ut, 3.0) if va_sq > 0.0 else 3.0
+            dt = ds / vt
+            s_h += dt
+            s_cost_h += dt * float(risk_mult[nid])
+            s_min_u = min(s_min_u, float(field["usable"][nid]))
+        if not math.isfinite(s_min_u):
+            s_min_u = float(field["usable"][reached])
+        s_min = s_h * 60.0
+        s_cost = s_cost_h * 60.0
 
     raw_coords = [[round(float(lats[i]), 5), round(float(lons[i]), 5)] for i in path_idx]
     smooth_coords = _douglas_peucker(raw_coords, tol_km=0.35)
@@ -915,7 +1236,7 @@ def plan_astar_route(
         "leg_paths": leg_paths,
         "total_km": round(tot_a_km, 1),
         "straight_km": round(tot_s_km, 1),
-        "detour_pct": round((tot_a_km / max(tot_s_km, 0.1) - 1.0) * 100.0, 1),
+        "detour_pct": round(max(0.0, (tot_a_km / max(tot_s_km, 0.1) - 1.0) * 100.0), 1),
         "astar_time_min": round(tot_a_min, 1),
         "straight_time_min": round(tot_s_min, 1),
         "time_saved_min": round(tot_s_min - tot_a_min, 1),

@@ -482,3 +482,141 @@ def test_eval_route_planner_backtest_end_to_end(tmp_path: Path):
     assert metrics["tasks_evaluated"] >= 4
     assert metrics["astar_geometry"]["overall"]["tasks_with_fixes"] >= 4
     assert metrics["leg_risk"]["legs"] >= 8
+    assert metrics["astar_timing"]["mean_detour_pct"] >= 0.0
+
+
+def test_astar_flatland_stays_straight_and_detour_nonnegative():
+    """Diagonal flatland leg crossing 0.25-deg ERA5 chip borders must never produce negative
+    detour_pct (staircase bug) and must stay calmly near the straight S7F line."""
+    pts = [
+        [45.00, 6.00, 400.0],
+        [45.28, 6.18, 400.0],
+    ]
+    start_utc = pd.Timestamp("2025-07-01 12:00:00")
+    end_utc = pd.Timestamp("2025-07-01 15:00:00")
+    chips = grid.chips_in_box(44.70, 45.60, 5.65, 6.55)
+    hours = pd.date_range("2025-07-01 11:00", "2025-07-01 16:00", freq="h")
+
+    single_rows, lv_rows = [], []
+    for cid in chips:
+        cla, clo = grid.chip_centre(int(cid))
+        # Mild cross-chip gradient (~8% sunshine difference across 0.25-deg border)
+        sun_v = 760.0 if clo > 6.125 else 700.0
+        for h in hours:
+            single_rows.append({
+                "chip_id": int(cid), "time": h,
+                "blh_m": 1600.0, "cloud_base_m": 2100.0, "cape": 180.0, "cin": 10.0,
+                "sensible_heat_wm2": 200.0, "latent_heat_wm2": 60.0, "sunshine_wm2": sun_v,
+                "cloud_total": 0.15, "cloud_low": 0.05, "rain_mmh": 0.0, "t2m_c": 24.0, "dewpoint_c": 10.0,
+                "u10": 1.0, "v10": 1.5, "u100": 1.5, "v100": 2.0, "gust10": 4.0,
+            })
+            lv_rows.append({
+                "chip_id": int(cid), "time": h,
+                "u_925": 1.5, "v_925": 2.0, "z_925": 800.0, "t_925": 20.0,
+                "u_850": 1.5, "v_850": 2.5, "z_850": 1500.0, "t_850": 14.0, "rh_850": 45.0,
+                "u_700": 1.5, "v_700": 3.0, "z_700": 3100.0, "t_700": 3.0, "rh_700": 40.0,
+                "u_600": 1.5, "v_600": 3.0, "z_600": 4300.0, "t_600": -5.0,
+                "u_500": 1.5, "v_500": 3.0, "z_500": 5600.0, "t_500": -14.0,
+            })
+
+    tables = {
+        "single": pd.DataFrame(single_rows),
+        "levels": pd.DataFrame(lv_rows),
+        "extra": None,
+        "static": pd.DataFrame({"chip_id": chips, "ground_m": 250.0}),
+        "elev": pd.DataFrame({"chip_id": chips, "route_elev": 250.0}),
+        "cells": None,
+        "land": None,
+    }
+    sub_models = {
+        "sub_core60": {"features": ["wstar_rad"], "trees": [[0, 1.8, 1, 1.6, 2.0]]},
+        "sub_ceiling": {"features": ["blh_m"], "trees": [0.0]},
+        "sub_climb_prob": {"features": ["agl_in"], "trees": [0.0], "sigmoid": True},
+    }
+
+    res = RP.plan_astar_route(
+        pts, start_utc, end_utc, tables, sub_models,
+        opt_route=[[45.00, 6.00], [45.28, 6.18]], glider_class="CCC",
+    )
+    assert res is not None
+    assert res["detour_pct"] >= 0.0
+    assert res["total_km"] >= res["straight_km"] - 0.1
+    # Check every vertex stays within 1.5 km of the straight diagonal line in obstacle-free flatlands.
+    coords = res["coordinates"]
+    lats = np.array([c[0] for c in coords], dtype=np.float64)
+    lons = np.array([c[1] for c in coords], dtype=np.float64)
+    dists = ERP._polyline_min_dist_km(lats, lons, [[45.00, 6.00], [45.28, 6.18]])
+    assert float(np.max(dists)) < 1.5
+
+
+def test_landout_v1_calibrated_leg_risk_and_exposure():
+    """Verify `RP.predict_landout_prob` maps `upslope_flt`, `sun_direct_shaded`, `effective_solar_wm2`,
+    and applies isotonic calibration knots, and that `summarize_legs_and_difficulty` ranks crux legs
+    monotonically by cumulative leg exposure."""
+    pts = [
+        [45.00, 6.00, 400.0],
+        [45.14, 6.00, 1000.0],   # Leg 1 (~15.5 km): safe upslope & bright solar
+        [45.36, 6.00, 400.0],    # Leg 2 (~24.5 km): strong lee slope & shaded -> high landout risk
+    ]
+    seg = RW.sample_route_segments([p[0] for p in pts], [p[1] for p in pts], step_km=5.0)
+    seg.insert(0, "task_key", "new")
+    seg["has_route"] = True
+    lead = seg.copy()
+    is_leg1 = lead["leg_idx"] == 1
+    lead["seg_tail"] = 1.0
+    lead["seg_cross"] = 0.5
+    lead["wind_flt"] = 3.5
+    lead["gust10"] = 5.0
+    lead["rain_mmh"] = 0.0
+    lead["seg_upslope"] = np.where(is_leg1, -2.5, 2.0)
+    lead["sun_direct"] = np.where(is_leg1, 0.25, 0.80)
+    lead["sun_elev"] = 45.0
+    lead["sunshine_wm2"] = 650.0
+    lead["cell_usable_m"] = 1100.0
+    lead["time_lead"] = pd.Timestamp("2025-07-01 13:00:00")
+    pack = lead.copy()
+    pack["time_pack"] = pd.Timestamp("2025-07-01 14:00:00")
+
+    # Compact landout tree splitting on `upslope_flt` (aliased from `seg_upslope`) and `effective_solar_wm2`:
+    # lee slope (`upslope_flt <= 0`) -> raw sigmoid(0.5) ≈ 0.62 -> isotonic calibrated 0.14;
+    # sunny upslope -> raw sigmoid(-2.0) ≈ 0.12 -> isotonic calibrated 0.015.
+    sub_models = {
+        "landout_prob": {
+            "features": ["upslope_flt", "effective_solar_wm2", "agl_in", "p_climb_v1"],
+            "trees": [
+                [0, 0.0, 1, 0.35, -1.7],
+                [1, 400.0, 1, 0.15, -0.3],
+            ],
+            "sigmoid": True,
+        },
+        "landout_calibration": {
+            "x": [0.0, 0.15, 0.65, 1.0],
+            "y": [0.005, 0.015, 0.14, 0.30],
+        },
+    }
+    n = len(lead)
+    seg_preds = {
+        "c60_lead": np.full(n, 2.0),
+        "c60_pack": np.full(n, 1.8),
+        "u_lead": np.full(n, 1100.0),
+        "u_pack": np.full(n, 1000.0),
+        "p_low_lead": np.full(n, 0.40),
+        "p_cruise_lead": np.full(n, 0.50),
+    }
+    p_lo = RP.predict_landout_prob(lead, sub_models, usable_m=seg_preds["u_lead"], p_low=seg_preds["p_low_lead"])
+    assert p_lo is not None
+    assert float(np.mean(p_lo[is_leg1])) > float(np.mean(p_lo[~is_leg1])) * 5.0
+    assert float(np.mean(p_lo[is_leg1])) == pytest.approx(0.132, abs=0.02)
+
+    seg_preds["p_landout_lead"] = p_lo
+    legs, _ = RP.summarize_legs_and_difficulty(
+        lead, pack, seg_preds, pts, goal_share=0.55, stopped_prob=0.05, mc_pack_margin_h=0.5,
+    )
+    assert len(legs) == 2
+    assert legs[1]["pred_landout_exposure"] > legs[0]["pred_landout_exposure"] * 5.0
+    assert legs[1]["risk_score"] > legs[0]["risk_score"] + 30
+    assert legs[0]["risk_level"] == "low"
+    assert legs[1]["risk_level"] in ("moderate", "high", "crux")
+    assert legs[1]["is_crux"] is True
+    assert legs[0]["is_crux"] is False
+    assert any("landout exposure" in r.lower() for r in legs[1]["reasons"])

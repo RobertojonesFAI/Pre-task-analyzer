@@ -80,6 +80,7 @@ export type LegDiagnostic = {
   p_climb_low: number | null;
   p_climb_cruise: number | null;
   pred_landout_prob?: number | null;
+  pred_landout_exposure?: number | null;
   lee_share: number | null;
   rain_max_mmh: number | null;
   mc_lead_min: number;

@@ -200,6 +200,8 @@ def _load_sub_models(db: Path, bundle_path: Path | None, thermal_v1_path: Path |
             sub["landout_prob"] = tmod["landout_prob_fc"]
         elif tmod.get("landout_prob") is not None:
             sub["landout_prob"] = tmod["landout_prob"]
+        if tmod.get("landout_calibration") is not None:
+            sub["landout_calibration"] = tmod["landout_calibration"]
     return sub
 
 
@@ -318,7 +320,7 @@ def evaluate_route_planner(
         seg["has_route"] = True
         lats_all = [p[0] for p in pts]
         lons_all = [p[1] for p in pts]
-        pad = 0.30
+        pad = 0.35
         corridor_chips = set(int(c) for c in grid.chips_in_box(
             min(lats_all) - pad, max(lats_all) + pad, min(lons_all) - pad, max(lons_all) + pad
         ))
@@ -357,19 +359,20 @@ def evaluate_route_planner(
         )
         sub_row = sub_df.loc[tk] if tk in sub_df.index else pd.Series(dtype=float)
         if has_landout_model and len(lead_panel):
-            lo_mod = sub_models["landout_prob"]
-            assert lo_mod is not None
-            f_lo = lo_mod["features"]
-            X_lo = LC._align_panel_matrix(lead_panel, f_lo)
-            if "agl_in" in f_lo:
-                X_lo[:, f_lo.index("agl_in")] = 300.0
-            if "agl_in_frac" in f_lo:
-                X_lo[:, f_lo.index("agl_in_frac")] = 300.0 / np.maximum(seg_preds["u_lead"], 100.0)
-            if "gaggle_n_prev5m" in f_lo:
-                X_lo[:, f_lo.index("gaggle_n_prev5m")] = 0.0
-            if "p_climb_v1" in f_lo:
-                X_lo[:, f_lo.index("p_climb_v1")] = seg_preds["p_low_lead"]
-            seg_preds["p_landout_lead"] = np.clip(LC.eval_compact_batch(lo_mod, X_lo), 0.0, 1.0)
+            cells_halo = RP.slice_cells_box(
+                raw_tables.get("cells"),
+                min(lats_all) - 0.10, max(lats_all) + 0.10,
+                min(lons_all) - 0.10, max(lons_all) + 0.10,
+            )
+            p_lo = RP.predict_landout_prob(
+                lead_panel,
+                sub_models,
+                usable_m=seg_preds.get("u_lead"),
+                p_low=seg_preds.get("p_low_lead"),
+                cells_context=cells_halo,
+            )
+            if p_lo is not None:
+                seg_preds["p_landout_lead"] = p_lo
 
         legs_diag, diff_info = RP.summarize_legs_and_difficulty(
             lead_panel, pack_panel, seg_preds, pts,
@@ -460,6 +463,7 @@ def evaluate_route_planner(
                         "risk_level": str(lg["risk_level"]),
                         "is_crux_pred": bool(lg["is_crux"]),
                         "pred_landout_prob": lg.get("pred_landout_prob"),
+                        "pred_landout_exposure": lg.get("pred_landout_exposure"),
                         "landouts": cnt,
                         "launched": int(row.launched),
                         "landout_share": cnt / max(int(row.launched), 1),
@@ -566,6 +570,24 @@ def evaluate_route_planner(
             sub_lo = l_df.dropna(subset=["pred_landout_prob"])
             sp_lo = float(spearmanr(sub_lo["pred_landout_prob"], sub_lo["landout_share"]).statistic)
             metrics["leg_risk"]["spearman_landout_v1_vs_landout_share"] = round(sp_lo, 4) if math.isfinite(sp_lo) else None
+        if "pred_landout_exposure" in l_df and l_df["pred_landout_exposure"].notna().sum() >= 5:
+            sub_ex = l_df.dropna(subset=["pred_landout_exposure"])
+            sp_ex = float(spearmanr(sub_ex["pred_landout_exposure"], sub_ex["landout_share"]).statistic)
+            metrics["leg_risk"]["spearman_exposure_v1_vs_landout_share"] = round(sp_ex, 4) if math.isfinite(sp_ex) else None
+            y_hi_ex = (sub_ex["landout_share"] >= 0.15).astype(int).to_numpy()
+            if len(np.unique(y_hi_ex)) == 2:
+                metrics["leg_risk"]["auc_landout_v1_high_leg_ge_15pct"] = round(
+                    float(roc_auc_score(y_hi_ex, sub_ex["pred_landout_exposure"])), 4,
+                )
+            multi_ex = sub_ex[sub_ex["n_legs"] >= 2]
+            ex_hits = []
+            for _, g in multi_ex.groupby("task_key"):
+                if not g["is_crux_actual"].any():
+                    continue
+                top_ex = g.sort_values("pred_landout_exposure", ascending=False).iloc[0]
+                ex_hits.append(1.0 if bool(top_ex["is_crux_actual"]) else 0.0)
+            if ex_hits:
+                metrics["leg_risk"]["crux_top1_hit_rate_landout_v1"] = round(float(np.mean(ex_hits)), 4)
 
     metrics["runtime_s"] = round(time.time() - t0, 1)
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2, default=str), encoding="utf-8")
