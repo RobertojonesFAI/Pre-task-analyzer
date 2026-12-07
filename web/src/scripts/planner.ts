@@ -220,14 +220,14 @@ export function attachMap(m: maplibregl.Map) {
   m.addLayer({ id: "plan-astar-casing", type: "line", source: "plan-analysis", filter: ["==", ["get", "kind"], "astar"],
     layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": 5.2, "line-opacity": 0.88 } });
   m.addLayer({ id: "plan-astar", type: "line", source: "plan-analysis", filter: ["==", ["get", "kind"], "astar"],
-    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#0e7490", "line-width": 3.0, "line-dasharray": [3.2, 1.8] } });
-  // Violet ghost preview for suggested alternative tasks
+    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#1d4f99", "line-width": 3.0, "line-dasharray": [3.2, 1.8] } });
+  // Muted slate-plum ghost preview for suggested alternative tasks
   m.addLayer({ id: "plan-alt-cyl-fill", type: "fill", source: "plan-alt", filter: ["==", ["get", "kind"], "cyl"],
-    paint: { "fill-color": "#6d28d9", "fill-opacity": 0.08 } });
+    paint: { "fill-color": "#554b6e", "fill-opacity": 0.08 } });
   m.addLayer({ id: "plan-alt-cyl-line", type: "line", source: "plan-alt", filter: ["==", ["get", "kind"], "cyl"],
-    paint: { "line-color": "#6d28d9", "line-width": 1.6, "line-dasharray": [3, 2] } });
+    paint: { "line-color": "#554b6e", "line-width": 1.6, "line-dasharray": [3, 2] } });
   m.addLayer({ id: "plan-alt-line", type: "line", source: "plan-alt", filter: ["==", ["get", "kind"], "line"],
-    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#6d28d9", "line-width": 3.0, "line-dasharray": [4.5, 2.2] } });
+    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#554b6e", "line-width": 3.0, "line-dasharray": [4.5, 2.2] } });
   m.addLayer({ id: "plan-wps-dot", type: "circle", source: "plan-wps",
     paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 7, 2.5, 11, 4.5],
       "circle-color": ["case", ["get", "extra"], "#7b3fa0", "#3d3c39"], "circle-stroke-color": "#ffffff", "circle-stroke-width": 1.2 } });
