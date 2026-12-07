@@ -125,6 +125,87 @@ export type UncertaintyBand = {
   goal_share_90?: [number, number];
 };
 
+export type CivlEventInfo = {
+  id?: number | string | null;
+  slug: string;
+  title: string;
+  url: string;
+  discipline?: string;
+  fai_category?: string;
+  date_from?: string;
+  date_to?: string;
+  start?: string;
+  end?: string;
+  country?: string;
+  city?: string;
+  lat?: number | null;
+  lon?: number | null;
+  participants_count?: number;
+  dist_km?: number | null;
+  nearest_site_id?: string | null;
+  nearest_site_name?: string | null;
+  nearest_site_km?: number | null;
+};
+
+export type FieldPresetInfo = {
+  id: string;
+  label: string;
+  launched: number;
+};
+
+export type CivlEventsResponse = {
+  events: CivlEventInfo[];
+  presets: FieldPresetInfo[];
+  error?: string;
+};
+
+export type FieldSummary = {
+  source: "template" | "civlcomps" | "preset";
+  slug?: string;
+  preset?: string;
+  title: string;
+  url?: string;
+  city?: string;
+  country?: string;
+  start?: string;
+  end?: string;
+  roster_mode?: string;
+  total_listed?: number;
+  confirmed_count?: number;
+  pilots: number;
+  elo_matched?: number;
+  wprs_estimated?: number;
+  class_prior_only?: number;
+  field_top10: number;
+  field_top30?: number;
+  field_mean: number;
+  field_median?: number;
+  field_iqr?: number;
+  class_shares: Record<string, number>;
+  tier_label: string;
+};
+
+export type GaggleArrivals = {
+  lead_gaggle_size: number | null;
+  gaggle_size_med: number | null;
+  nn_dist_km: number | null;
+  solo_share: number | null;
+  arrival_h: {
+    winner: number;
+    p25?: number;
+    median?: number;
+    p75?: number;
+    p90?: number;
+  };
+  gap_min?: Record<string, number>;
+};
+
+export type FieldSpec = {
+  source: "template" | "civlcomps" | "preset";
+  event?: string;
+  preset?: string;
+};
+
 export type AlternativeTurnpoint = {
   name: string;
   lat: number;
@@ -177,6 +258,8 @@ export type Prediction = {
   goal_share: number;
   stopped_prob?: number | null;
   uncertainty?: UncertaintyBand | null;
+  field_summary?: FieldSummary | null;
+  gaggle_arrivals?: GaggleArrivals | null;
   difficulty?: DifficultyInfo | null;
   legs?: LegDiagnostic[];
   astar_route?: AStarRoute | null;
@@ -195,6 +278,46 @@ export type WeatherRequest = {
 };
 
 const modelCache = new Map<string, Promise<ForecastModelsResponse>>();
+const civlListCache = new Map<string, Promise<CivlEventsResponse>>();
+const civlFieldCache = new Map<string, Promise<FieldSummary>>();
+
+export function fetchCivlEvents(site?: string): Promise<CivlEventsResponse> {
+  const key = site ?? "";
+  if (!civlListCache.has(key)) {
+    const qs = site ? `?${new URLSearchParams({ site })}` : "";
+    const p = fetch(`${API}/civlcomps/events${qs}`)
+      .then(async (r) => {
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : r.statusText);
+        return j as CivlEventsResponse;
+      })
+      .catch((err) => {
+        civlListCache.delete(key);
+        throw err;
+      });
+    civlListCache.set(key, p);
+  }
+  return civlListCache.get(key)!;
+}
+
+export function fetchCivlEventField(event: string): Promise<FieldSummary> {
+  const key = event.trim();
+  if (!civlFieldCache.has(key)) {
+    const qs = new URLSearchParams({ event: key });
+    const p = fetch(`${API}/civlcomps/event?${qs}`)
+      .then(async (r) => {
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : r.statusText);
+        return j as FieldSummary;
+      })
+      .catch((err) => {
+        civlFieldCache.delete(key);
+        throw err;
+      });
+    civlFieldCache.set(key, p);
+  }
+  return civlFieldCache.get(key)!;
+}
 
 export function fetchForecastModels(site: string, date?: string): Promise<ForecastModelsResponse> {
   const key = `${site}|${date ?? ""}`;
@@ -227,6 +350,7 @@ export async function predictRoute(body: {
   start_solar_h?: number;
   window_h?: number;
   weather?: WeatherRequest;
+  field?: FieldSpec;
 }): Promise<Prediction> {
   const r = await fetch(`${API}/predict`, {
     method: "POST",
@@ -246,6 +370,7 @@ export async function suggestAlternatives(body: {
   start_solar_h?: number;
   window_h?: number;
   weather?: WeatherRequest;
+  field?: FieldSpec;
   goal_min?: number;
   goal_max?: number;
   target_winner_h?: number | null;

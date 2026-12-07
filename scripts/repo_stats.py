@@ -136,6 +136,7 @@ def collect(db):
         ("task_v1", "metrics.json"),
         ("task_v2", "metrics.json"),
         ("route_planner_eval", "metrics.json"),
+        ("gaggle_arrivals", "metrics.json"),
         ("wind_check", "summary.json"),
     ):
         p = db / "models" / name / f
@@ -393,6 +394,16 @@ def markdown(s, sites, n_cells):
                 f"Route planner backtest ({rpe['tasks_evaluated']} tasks): "
                 f"A* median distance to leaders {geom.get('astar_med_dist_km', '–')} km vs straight {geom.get('straight_med_dist_km', '–')} km; "
                 f"leg risk vs landout share Spearman {lr.get('spearman_risk_vs_landout_share', '–')}.",
+                "",
+            ]
+        ga = m.get("gaggle_arrivals") or {}
+        if ga.get("tasks_with_gaggle"):
+            arr50 = (ga.get("arrivals") or {}).get("dt_p50_min") or {}
+            lg = (ga.get("gaggle") or {}).get("lead_gaggle_size") or {}
+            lines += [
+                f"Gaggle & arrival dynamics ({ga['tasks_with_gaggle']:,} tasks): "
+                f"lead gaggle R² {lg.get('r2', '–')} (Spearman {lg.get('spearman', '–')}); "
+                f"median arrival gap MAE {arr50.get('mae_min', '–')} min vs ratio baseline {arr50.get('baseline_mae_min', '–')} min.",
                 "",
             ]
         wc = (m.get("wind_check") or {}).get("bands")

@@ -461,3 +461,75 @@ def predict_pilot_goal_compact(
     else:
         p_cal = p_raw
     return float(np.mean(np.clip(p_cal, 0.0, 1.0)))
+
+
+def predict_gaggle_and_arrivals(
+    gaggle_bundle: dict[str, Any] | None,
+    feature_row: dict[str, Any],
+    pred_winner_h: float | None,
+    pred_goal_share: float | None,
+) -> dict[str, Any] | None:
+    """Evaluate compact `gaggle_v1` trees (expected gaggle size, spacing, solo share, and
+    monotonic goal arrival-time curve `winner / p25 / median / p75 / p90`) in pure NumPy."""
+    if not isinstance(gaggle_bundle, dict) or pred_winner_h is None or not math.isfinite(float(pred_winner_h)):
+        return None
+    g_mods = gaggle_bundle.get("gaggle_models") or {}
+    a_mods = gaggle_bundle.get("arrival_models") or {}
+    if not g_mods and not a_mods:
+        return None
+
+    row = dict(feature_row)
+    win_h = max(0.15, float(pred_winner_h))
+    row["pred_winner_h"] = win_h
+    if pred_goal_share is not None and math.isfinite(float(pred_goal_share)):
+        row["pred_goal_share"] = float(pred_goal_share)
+
+    def _eval(mod: dict[str, Any] | None) -> float | None:
+        if not isinstance(mod, dict) or not mod.get("features"):
+            return None
+        vec = [row.get(f) for f in mod["features"]]
+        val = float(eval_compact_one(mod, vec))
+        return val if math.isfinite(val) else None
+
+    launched_v = float(row.get("launched") or 80.0)
+    lead_g = _eval(g_mods.get("lead_gaggle_size"))
+    med_g = _eval(g_mods.get("gaggle_size_med"))
+    nn_d = _eval(g_mods.get("nn_dist_km"))
+    solo_s = _eval(g_mods.get("solo_share"))
+
+    if lead_g is not None:
+        lead_g = max(1.0, min(launched_v, lead_g))
+        row["pred_lead_gaggle_size"] = lead_g
+    if med_g is not None:
+        med_g = max(1.0, min(launched_v, med_g))
+        row["pred_gaggle_size_med"] = med_g
+    if nn_d is not None:
+        nn_d = max(0.15, min(25.0, nn_d))
+        row["pred_nn_dist_km"] = nn_d
+    if solo_s is not None:
+        solo_s = max(0.0, min(1.0, solo_s))
+        row["pred_solo_share"] = solo_s
+
+    # Enforce strict non-crossing monotonicity across predicted arrival gaps (minutes behind winner).
+    dt_vals: dict[str, float] = {}
+    prev_dt = 0.0
+    for key in ("dt_p25_min", "dt_p50_min", "dt_p75_min", "dt_p90_min"):
+        v = _eval(a_mods.get(key))
+        if v is not None:
+            v = max(prev_dt, min(240.0, v))
+            dt_vals[key] = v
+            prev_dt = v
+
+    arrival_h: dict[str, float] = {"winner": round(win_h, 3)}
+    for label, key in (("p25", "dt_p25_min"), ("median", "dt_p50_min"), ("p75", "dt_p75_min"), ("p90", "dt_p90_min")):
+        if key in dt_vals:
+            arrival_h[label] = round(win_h + dt_vals[key] / 60.0, 3)
+
+    return {
+        "lead_gaggle_size": round(lead_g, 1) if lead_g is not None else None,
+        "gaggle_size_med": round(med_g, 1) if med_g is not None else None,
+        "nn_dist_km": round(nn_d, 2) if nn_d is not None else None,
+        "solo_share": round(solo_s, 3) if solo_s is not None else None,
+        "arrival_h": arrival_h,
+        "gap_min": {k.replace("dt_", "").replace("_min", ""): round(v, 1) for k, v in dt_vals.items()},
+    }

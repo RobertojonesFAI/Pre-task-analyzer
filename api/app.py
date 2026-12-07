@@ -45,7 +45,7 @@ if str(ROOT / "scripts") not in sys.path:
 
 from pta import grid, lgb_compact as LC, route_planner as RP, route_weather as RW  # noqa: E402
 import task_model as TM  # noqa: E402
-from api import forecast as FC  # noqa: E402
+from api import civlcomps as CC, forecast as FC  # noqa: E402
 
 DB = Path(os.environ.get("PTA_DB", ROOT / "database"))
 WEB = Path(os.environ.get("PTA_WEB", DB / "web_data"))
@@ -209,15 +209,34 @@ def load_from(db_dir: Path | None = None, web_dir: Path | None = None) -> None:
         pdf = pd.read_parquet(pilot_path) if pilot_path is not None else None
         STATE["pilot_df"], STATE["pilot_idx"] = _index_pilot_fields(pdf)
 
+        elo_candidates = [
+            bundle_path.parent / "pilot_elo_index.parquet",
+            DB / "models" / "task_v2" / "pilot_elo_index.parquet",
+        ]
+        elo_path = next((p for p in elo_candidates if p.exists()), None)
+        elo_df = pd.read_parquet(elo_path) if elo_path is not None else None
+        STATE["elo_lookup"] = CC.index_elo_table(elo_df)
+        STATE["elo_index_pilots"] = 0 if elo_df is None else len(elo_df)
+
         tv1_candidates = [
             DB / "models" / "thermal_v1" / "compact_thermal_v1.json",
             WEB / "compact_thermal_v1.json",
         ]
         tv1_path = next((p for p in tv1_candidates if p.exists()), None)
         STATE["thermal_v1"] = json.loads(tv1_path.read_text(encoding="utf-8")) if tv1_path is not None else None
+
+        gag_candidates = [
+            DB / "models" / "gaggle_arrivals" / "compact_gaggle_v1.json",
+            WEB / "compact_gaggle_v1.json",
+        ]
+        gag_path = next((p for p in gag_candidates if p.exists()), None)
+        STATE["gaggle_v1"] = json.loads(gag_path.read_text(encoding="utf-8")) if gag_path is not None else None
     else:
         STATE["v2"] = None
         STATE["thermal_v1"] = None
+        STATE["gaggle_v1"] = None
+        STATE["elo_lookup"] = CC.index_elo_table(None)
+        STATE["elo_index_pilots"] = 0
         STATE["model_version"] = str(STATE["model"].get("version") or "v1")
         raw_tables = TM.load_tables(DB)
         for k in ("single", "levels", "extra", "static", "elev"):
@@ -277,6 +296,8 @@ def health():
         "forecast_models": len(FC.MODELS),
         "qm_models": qm_models,
         "thermal_v1_loaded": STATE.get("thermal_v1") is not None,
+        "gaggle_v1_loaded": STATE.get("gaggle_v1") is not None,
+        "elo_index_pilots": int(STATE.get("elo_index_pilots") or 0),
     }
 
 
@@ -314,11 +335,76 @@ def forecast_models(
     }
 
 
+@app.get("/civlcomps/events")
+def civlcomps_events(site: str | None = None, refresh: bool = False):
+    """List active and upcoming `paragliding-xc` events from `civlcomps.org`, sorted closest to `site`."""
+    near_lat: float | None = None
+    near_lon: float | None = None
+    if site is not None:
+        s = STATE.get("sites", {}).get(site)
+        if s is not None:
+            near_lat, near_lon = float(s["lat"]), float(s["lon"])
+
+    priors = ((STATE.get("v2") or {}).get("field_priors") or CC.DEFAULT_FIELD_PRIORS)
+    presets = [
+        {"id": k, "label": str(v.get("label") or k), "launched": int(v.get("launched") or 75)}
+        for k, v in (priors.get("presets") or CC.DEFAULT_FIELD_PRIORS["presets"]).items()
+    ]
+    try:
+        events = CC.list_pg_events(near_lat=near_lat, near_lon=near_lon, force_refresh=refresh)
+    except Exception as exc:
+        return {"events": [], "presets": presets, "error": f"Could not reach civlcomps.org: {exc}"}
+
+    # Match each event to our closest known competition site (within 60 km) for quick reference.
+    sites_dict = STATE.get("sites") or {}
+    if sites_dict and events:
+        s_ids = list(sites_dict.keys())
+        s_lats = np.array([float(sites_dict[k]["lat"]) for k in s_ids], dtype=np.float64)
+        s_lons = np.array([float(sites_dict[k]["lon"]) for k in s_ids], dtype=np.float64)
+        for ev in events:
+            if ev.get("lat") is not None and ev.get("lon") is not None:
+                ela, elo = float(ev["lat"]), float(ev["lon"])
+                cos_l = max(math.cos(math.radians(ela)), 0.15)
+                dkm = np.hypot((s_lons - elo) * 111.32 * cos_l, (s_lats - ela) * 111.32)
+                bi = int(np.argmin(dkm))
+                if float(dkm[bi]) <= 60.0:
+                    ev["nearest_site_id"] = s_ids[bi]
+                    ev["nearest_site_name"] = sites_dict[s_ids[bi]]["name"]
+                    ev["nearest_site_km"] = round(float(dkm[bi]), 1)
+                else:
+                    ev["nearest_site_id"] = None
+                    ev["nearest_site_name"] = None
+                    ev["nearest_site_km"] = None
+    return {"events": events, "presets": presets}
+
+
+@app.get("/civlcomps/event")
+def civlcomps_event_field(event: str, refresh: bool = False):
+    """Fetch a CIVL Comps event's confirmed participants and return anonymous Elo & wing summary."""
+    try:
+        roster = CC.fetch_event_participants(event, force_refresh=refresh)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, f"Could not load CIVL Comps event: {exc}") from exc
+    if not roster.get("pilots"):
+        raise HTTPException(404, "No participants found for this CIVL Comps event")
+    priors = ((STATE.get("v2") or {}).get("field_priors") or CC.DEFAULT_FIELD_PRIORS)
+    _, _, summary = CC.build_field_from_roster(roster, elo_lookup=STATE.get("elo_lookup"), priors=priors)
+    return summary
+
+
 class WeatherSpec(BaseModel):
     source: Literal["era5", "forecast"] = "era5"
     date: str | None = Field(None, description="YYYY-MM-DD forecast date (required when source='forecast')")
     models: list[str] | None = Field(None, description="forecast model ids; omit for all models available at this site/date")
     weights: dict[str, float] | None = Field(None, description="optional per-model blend weights")
+
+
+class FieldSpec(BaseModel):
+    source: Literal["template", "civlcomps", "preset"] = "template"
+    event: str | None = Field(None, description="CIVL Comps event slug or URL when source='civlcomps'")
+    preset: str | None = Field(None, description="Field tier preset ('pwc', 'cat1', 'cat2_open', 'sport_enc') when source='preset'")
 
 
 class Request(BaseModel):
@@ -333,6 +419,7 @@ class Request(BaseModel):
     ss_km: float | None = Field(None, description="the route's optimized speed-section distance (S7F), when the page "
                                                   "computed it from the cylinders")
     weather: WeatherSpec | None = None
+    field: FieldSpec | None = None
 
 
 class AlternativesRequest(BaseModel):
@@ -343,6 +430,7 @@ class AlternativesRequest(BaseModel):
     start_solar_h: float | None = None
     window_h: float | None = None
     weather: WeatherSpec | None = None
+    field: FieldSpec | None = None
     goal_min: float = Field(0.40, ge=0.05, le=0.95)
     goal_max: float = Field(0.70, ge=0.05, le=0.98)
     target_winner_h: float | None = Field(None, gt=0.4, le=8.0)
@@ -600,6 +688,73 @@ def _forecast_base_dict(
     return row, ss_km, km, start_solar, window, start, end
 
 
+def _resolve_live_field(
+    field_spec: FieldSpec | None,
+    v2: dict[str, Any] | None,
+) -> tuple[dict[str, float] | None, pd.DataFrame | None, dict[str, Any] | None]:
+    """Resolve an optional live CIVL Comps roster or preset into `(task_overrides, pilot_rows, summary)`."""
+    if field_spec is None or field_spec.source == "template":
+        return None, None, None
+    priors = ((v2 or {}).get("field_priors") or CC.DEFAULT_FIELD_PRIORS)
+    if field_spec.source == "civlcomps":
+        if not field_spec.event:
+            raise HTTPException(422, "field.event (CIVL Comps slug or URL) is required when field.source='civlcomps'")
+        try:
+            roster = CC.fetch_event_participants(field_spec.event)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(502, f"Could not load CIVL Comps event: {exc}") from exc
+        if not roster.get("pilots"):
+            raise HTTPException(404, "No participants found for this CIVL Comps event")
+        return CC.build_field_from_roster(roster, elo_lookup=STATE.get("elo_lookup"), priors=priors)
+    if field_spec.source == "preset":
+        try:
+            return CC.build_field_from_preset(field_spec.preset or "cat2_open", priors=priors)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return None, None, None
+
+
+def _apply_field_overrides(base_row: dict[str, float | None], overrides: dict[str, float] | None) -> None:
+    if not overrides:
+        return
+    for k, v in overrides.items():
+        base_row[k] = float(v)
+
+
+def _evaluate_gaggle_arrivals(
+    base_row: dict[str, float | None],
+    wx_row: pd.Series | None,
+    sub_row: pd.Series | None,
+    pilot_rows: pd.DataFrame | None,
+    winner_h: float | None,
+    goal_share: float | None,
+) -> dict[str, Any] | None:
+    """Evaluate optional compact `gaggle_v1` models for gaggle size, spacing & goal arrival curve."""
+    g_bundle = STATE.get("gaggle_v1")
+    if g_bundle is None or winner_h is None:
+        return None
+    feat: dict[str, Any] = dict(base_row)
+    if wx_row is not None:
+        for k, val in wx_row.items():
+            if k != "has_route" and not pd.isna(val):
+                feat[k] = float(val)
+    if sub_row is not None:
+        for k, val in sub_row.items():
+            if not pd.isna(val):
+                feat[k] = float(val)
+    if pilot_rows is not None and len(pilot_rows):
+        if feat.get("field_mean") is None and "rating_before" in pilot_rows:
+            feat["field_mean"] = float(pilot_rows["rating_before"].mean())
+        if feat.get("field_iqr") is None and "rating_before" in pilot_rows and len(pilot_rows) >= 4:
+            r_arr = pilot_rows["rating_before"].to_numpy(dtype=np.float64)
+            feat["field_iqr"] = float(np.quantile(r_arr, 0.75) - np.quantile(r_arr, 0.25))
+        if feat.get("en_c_share") is None and "glider_class" in pilot_rows:
+            feat["en_c_share"] = float((pilot_rows["glider_class"] == "EN-C").mean())
+    return LC.predict_gaggle_and_arrivals(g_bundle, feat, winner_h, goal_share)
+
+
 # ── Task Model v2-slim End-to-End Route Scorer ───────────────────────────────
 
 def _score_route_v2(
@@ -615,6 +770,7 @@ def _score_route_v2(
     tables_slice: dict[str, pd.DataFrame | None],
     seg_df: pd.DataFrame | None = None,
     return_details: bool = False,
+    pilot_rows_override: pd.DataFrame | None = None,
 ) -> tuple[Any, ...]:
     """Evaluate `v2_slim` (`winner_kmh`, `goal_share` + `pilot_goal_slim` blend, `stopped_prob`) on one route.
 
@@ -673,7 +829,7 @@ def _score_route_v2(
     kmh = max(5.0, float(LC.eval_compact_one(mk, x_kmh)))
     goal_task = min(1.0, max(0.0, float(LC.eval_compact_one(mg, x_goal))))
 
-    pilot_rows = _pilot_rows_for_task(task_key_for_pilots)
+    pilot_rows = pilot_rows_override if pilot_rows_override is not None else _pilot_rows_for_task(task_key_for_pilots)
     goal_pilot = LC.predict_pilot_goal_compact(
         models.get("pilot_goal"),
         v2.get("pilot_goal_calibration"),
@@ -867,9 +1023,13 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
     )
 
     v2 = STATE.get("v2")
+    field_overrides, pilot_override, field_summary = _resolve_live_field(req.field, v2)
+    _apply_field_overrides(base_row, field_overrides)
     model_results = []
     calibrated_tables: list[dict[str, pd.DataFrame | None]] = []
     single_model_details: dict[str, Any] | None = None
+    single_wx_row: pd.Series | None = None
+    single_sub_row: pd.Series | None = None
     seg_fc: pd.DataFrame | None = None
 
     if v2 is not None:
@@ -910,11 +1070,13 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
                 kmh, goal, stop_p, wx_row, sub_row, det = _score_route_v2(
                     v2, base_row, site, str(task["key"]), pts, ss_km,
                     str(target_date), start, end, tbls, seg_df=seg_fc, return_details=True,
+                    pilot_rows_override=pilot_override,
                 )
             else:
                 kmh, goal, stop_p, wx_row, sub_row = _score_route_v2(
                     v2, base_row, site, str(task["key"]), pts, ss_km,
                     str(target_date), start, end, tbls, seg_df=seg_fc,
+                    pilot_rows_override=pilot_override,
                 )
                 det = None
             if pd.isna(wx_row.get("t2m_mean")) and pd.isna(wx_row.get("wind_flt_mean")) and pd.isna(wx_row.get("wind100_mean")):
@@ -923,6 +1085,8 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
             calibrated_tables.append(tbls)
             if det is not None:
                 single_model_details = det
+                single_wx_row = wx_row
+                single_sub_row = sub_row
             spec = FC.MODEL_BY_ID[mid]
             model_results.append({
                 "id": mid,
@@ -984,19 +1148,27 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
     legs_diag: list[dict[str, Any]] = []
     difficulty: dict[str, Any] | None = None
     astar_route: dict[str, Any] | None = None
+    gaggle_arrivals: dict[str, Any] | None = None
     if v2 is not None and calibrated_tables and seg_fc is not None:
         cons_tbls = RP.average_weather_tables(calibrated_tables)
         if single_model_details is not None and len(calibrated_tables) == 1:
             det_cons = single_model_details
+            wx_cons, sub_cons = single_wx_row, single_sub_row
         else:
-            _, _, _, _, _, det_cons = _score_route_v2(
+            _, _, _, wx_cons, sub_cons, det_cons = _score_route_v2(
                 v2, base_row, site, str(task["key"]), pts, ss_km,
                 str(target_date), start, end, cons_tbls, seg_df=seg_fc, return_details=True,
+                pilot_rows_override=pilot_override,
             )
         legs_diag, difficulty = RP.summarize_legs_and_difficulty(
             det_cons["lead_panel"], det_cons["pack_panel"], det_cons["seg_preds"],
             pts, blend["mean"]["goal_share"], blend["mean"].get("stopped_prob"),
             det_cons["mc_pack_margin_h"], tp_names=req.tp_names,
+        )
+        eff_pilots = pilot_override if pilot_override is not None else _pilot_rows_for_task(str(task["key"]))
+        gaggle_arrivals = _evaluate_gaggle_arrivals(
+            base_row, wx_cons, sub_cons, eff_pilots,
+            blend["mean"]["winner_h"], blend["mean"]["goal_share"],
         )
         if req.include_astar:
             astar_route = RP.plan_astar_route(
@@ -1016,6 +1188,8 @@ def _predict_forecast(req: Request, site: dict, data: dict, task: dict, pts: lis
         "goal_share": blend["mean"]["goal_share"],
         "stopped_prob": blend["mean"].get("stopped_prob"),
         "uncertainty": _prediction_uncertainty(v2, "forecast", blend["mean"]["winner_h"], blend["mean"]["goal_share"]),
+        "field_summary": field_summary,
+        "gaggle_arrivals": gaggle_arrivals,
         "difficulty": difficulty,
         "legs": legs_diag,
         "astar_route": astar_route,
@@ -1059,6 +1233,8 @@ def predict(req: Request):
             task, data["features"], site, data["tasks"], pts, None,
             req.start_solar_h, req.window_h, tpl, req.ss_km,
         )
+        field_overrides, pilot_override, field_summary = _resolve_live_field(req.field, v2)
+        _apply_field_overrides(base_new, field_overrides)
         seg_new = RW.sample_route_segments([p[0] for p in pts], [p[1] for p in pts])
         seg_new.insert(0, "task_key", "new")
         seg_new["has_route"] = True
@@ -1077,6 +1253,7 @@ def predict(req: Request):
         kmh_raw, goal_raw, stop_p, wx_row, sub_row, det_new = _score_route_v2(
             v2, base_new, site, str(task["key"]), pts, ss_km,
             str(task["date"]), start_new, end_new, tbls_slice, seg_df=seg_new, return_details=True,
+            pilot_rows_override=pilot_override,
         )
 
         if seg_tpl is not None and len(seg_tpl):
@@ -1112,6 +1289,8 @@ def predict(req: Request):
             )
 
         win_h_era = round(ss_km / kmh, 3) if kmh > 0 else None
+        eff_pilots_era = pilot_override if pilot_override is not None else _pilot_rows_for_task(str(task["key"]))
+        gaggle_era = _evaluate_gaggle_arrivals(base_new, wx_row, sub_row, eff_pilots_era, win_h_era, goal)
         return {
             "source": "era5",
             "model_version": STATE.get("model_version", "v2_slim"),
@@ -1122,6 +1301,8 @@ def predict(req: Request):
             "goal_share": round(goal, 3),
             "stopped_prob": round(stop_p, 3) if stop_p is not None else None,
             "uncertainty": _prediction_uncertainty(v2, "era5", win_h_era, goal),
+            "field_summary": field_summary,
+            "gaggle_arrivals": gaggle_era,
             "difficulty": difficulty,
             "legs": legs_diag,
             "astar_route": astar_route,
@@ -1403,6 +1584,7 @@ def suggest_alternatives(req: AlternativesRequest):
         pred_g_anchor = float(task["pred_goal"]) if task.get("pred_goal") is not None else goal_tpl
 
     # Stage 2: score all Stage-1 candidates through full `v2_slim` (+ sub-models + pilot_goal_slim + stopped).
+    alt_field_overrides, alt_pilot_override, _ = _resolve_live_field(req.field, v2)
     scored: list[dict[str, Any]] = []
     for cand in candidates:
         tps = cand["turnpoints"]
@@ -1423,9 +1605,11 @@ def suggest_alternatives(req: AlternativesRequest):
             task, data["features"], site, data["tasks"], c_pts, target_date,
             req.start_solar_h, req.window_h, tpl, ss_c,
         )
+        _apply_field_overrides(base_c, alt_field_overrides)
         kmh_r, goal_r, stop_r, _, _, det_c = _score_route_v2(
             v2, base_c, site, str(task["key"]), c_pts, ss_c,
             date_str, st_c, en_c, c_tbls, seg_df=seg_c, return_details=True,
+            pilot_rows_override=alt_pilot_override,
         )
         if not is_fc:
             kmh_f = max(5.0, pred_k_anchor * kmh_r / max(kmh_tpl, 1.0))
@@ -1491,6 +1675,7 @@ def suggest_alternatives(req: AlternativesRequest):
                 mk_m, mg_m, ms_m, _, _ = _score_route_v2(
                     v2, raw_c["_base"], site, str(task["key"]), raw_c["_pts"], alt["ss_km"],
                     date_str, raw_c["_st"], raw_c["_en"], mt, seg_df=raw_c["_seg"],
+                    pilot_rows_override=alt_pilot_override,
                 )
                 m_kmhs.append(mk_m)
                 m_hs.append(alt["ss_km"] / mk_m)
