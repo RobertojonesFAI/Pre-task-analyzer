@@ -2,7 +2,7 @@
 
 What each step has produced on the full database, in the order the notebooks run. Numbers are copied from the notebooks' output; `results/` holds the statistics and maps generated from the database itself (notebook 12). Both are refreshed every 10 to 15 commits.
 
-Last update: 7 December 2026 (Thermal v1, Landout Risk, Route Planner backtest & calibration added; `results/` refreshed).
+Last update: 7 December 2026 (Thermal v1, Landout Risk, Route Planner backtest, and NB 20 Gaggle & Arrival Dynamics added; `results/` refreshed).
 
 ## Database
 
@@ -320,3 +320,32 @@ Calibrated leg risk tiers across all `1,825` legs (previously `1,815` of `1,825`
 Reading:
 - **Pre-flight leg landout risk is strongly predictive once anchored to `landout_v1` exposure:** Spearman flips from `−0.069` to `+0.231` (`+0.271` on pure exposure), high-landout leg AUC rises from `0.448` to `0.641` (`0.658` pure), top-1 crux accuracy jumps from near-random `23.3%` to **`34.0%` (`37.7%` pure, 1.77× random)**, and all four UI risk tiers separate real landout rates monotonically (`4.8% → 8.7% → 11.5% → 15.3%`).
 - **A\* route timing beats the straight baseline (`r = 0.516` vs `0.444`)**, while geometric track proximity splits cleanly by terrain regime: in mountains (`relief ≥ 500 m`), A\* stays within `84 m` of the S7F straight line (`1.053` vs `0.969 km`) while routing around unflyable passes; in flatlands (`relief < 500 m`), because convective cloud streets shift stochastically day-to-day rather than anchoring to fixed 1 km topography, even a small `+2%` lateral arc sits further (`1.393` vs `0.923 km`) from top finishers who fly closely along the S7F course line.
+
+## Gaggle dynamics and goal arrival-time curve (20)
+
+Measures empirical gaggle cohesion and inter-pilot spacing directly from 5 s `fixes/` across **`1,821` competition tasks (`618` competitions, `2,099` total tasks)** using 60 s race-window snapshots (connected components within `1.5 km` horizontal and `400 m` vertical), paired with goal arrival-time quantiles (`winner`, `p25`, `p50`, `p75`, `p90`) across **`1,532` tasks** (`scripts/build_gaggle_dynamics.py`, `notebooks/20_gaggle_and_arrivals.ipynb`).
+
+Empirical scaling across field Elo tiers (`field_top10`):
+
+| Elo tier (`field_top10`) | Tasks (with fixes) | Launched (med) | CCC share | Lead gaggle | Median gaggle | Neighbor dist | Solo share | Top-10 spread | `p25 − winner` | `Median − winner` | `p75 − winner` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `<1600` (Sport) | 338 (288) | 23 | 6% | 7.0 | 7.0 | 0.25 km | 10.5% | 2.33 km | +9.9 min | +19.5 min | +33.2 min |
+| `1600–1750` (Cat 2) | 611 (551) | 44 | 16% | 19.0 | 20.0 | 0.14 km | 4.8% | 1.73 km | +9.9 min | +20.7 min | +35.9 min |
+| `1750–1900` (Cat 2 High) | 610 (535) | 82 | 24% | 52.0 | 55.0 | 0.09 km | 2.8% | 1.13 km | +7.4 min | +17.7 min | +34.1 min |
+| `1900–2050` (Cat 1) | 423 (349) | 109 | 45% | 74.0 | 75.0 | 0.07 km | 2.8% | 0.69 km | +5.4 min | +14.2 min | +28.0 min |
+| `≥2050` (PWC / Worlds) | 115 (97) | 123 | 87% | **102.0** | **102.0** | **0.04 km** | **1.7%** | **0.46 km** | **+2.5 min** | **+6.7 min** | **+15.1 min** |
+
+5-fold competition-grouped out-of-fold evaluation (exported as pure-NumPy compact trees in `models/gaggle_arrivals/compact_gaggle_v1.json` for `api/app.py`):
+
+| Target | Tasks | MAE | Baseline MAE | R² | Spearman | Competition-clustered paired diff (95% CI) |
+|---|---:|---:|---:|---:|---:|---|
+| `lead_gaggle_size` | 1,821 | **14.79** pilots | 31.24 | **0.666** | **0.826** | **−16.46 (−18.04 to −14.85)** |
+| `gaggle_size_med` | 1,821 | **14.18** pilots | 31.62 | **0.691** | **0.840** | **−17.44 (−19.04 to −15.75)** |
+| `nn_dist_km` | 1,821 | **0.131 km** | 0.150 km | 0.311 | **0.668** | **−0.019 (−0.034 to −0.004)** |
+| `solo_share` | 1,821 | **0.050** | 0.067 | **0.520** | **0.591** | **−0.017 (−0.023 to −0.010)** |
+| `dt_p25_min` | 1,532 | **5.92 min** | — | 0.161 | 0.428 | −0.23 (−0.85 to +0.39) *(304 paired tasks)* |
+| `dt_p50_min` (median) | 1,532 | **8.80 min** | — | 0.242 | **0.515** | **−1.37 (−2.50 to −0.26)** |
+| `dt_p75_min` | 1,532 | **11.72 min** | — | 0.297 | **0.560** | **−3.17 (−4.82 to −1.63)** |
+| `dt_p90_min` | 1,532 | **14.84 min** | — | **0.325** | **0.577** | **−3.87 (−5.88 to −2.02)** |
+
+- **Task v3 readiness ablation (5-fold competition-grouped CV):** stacking out-of-fold predicted gaggle metrics on top of base pre-task features does **not** improve `winner_kmh` (`MAE 5.054` vs `4.986 km/h`, diff `+0.068`, `95% CI [+0.011, +0.127]`) or `goal_share` (`0.2084` vs `0.2083`, diff `+0.0001`, not significant), because those models already observe `launched`, `field_top10`, `field_top30`, and `ccc_share` directly. Gaggle modeling adds its strong, statistically significant value on the **goal arrival-time distribution** (`p50`, `p75`, `p90`) and pack spacing card, while Task Model v3 should draw new skill from route-level physical signals (`landout_v1` exposure along A\*, horizon-shaded thermal energy, and direct field Elo dispersion).

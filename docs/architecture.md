@@ -13,6 +13,7 @@ flowchart LR
         era5["ERA5 and ERA5-Land<br/>(CDS, ARCO-ERA5,<br/>Earth Engine)"]
         dem["Copernicus GLO-30 DEM"]
         om["Open-Meteo forecasts<br/>(live and archived)"]
+        civl["civlcomps.org<br/>(live event rosters)"]
     end
 
     subgraph db["Database (Parquet, Google Drive)"]
@@ -33,6 +34,7 @@ flowchart LR
         task2["Task model v2: 1 h route<br/>+ pilot model (17)"]
         rpe["Route planner backtest:<br/>A* & leg landouts (18)"]
         thermal1["Thermal v1 + Landout<br/>risk model (19)"]
+        gaggle["Gaggle dynamics &<br/>arrival curve (20)"]
     end
 
     subgraph serve["Serving"]
@@ -69,11 +71,16 @@ flowchart LR
     truth --> thermal1
     thermal -->|web data| web
     thermal1 -->|compact landout_v1| api
+    flights --> gaggle
+    basics --> gaggle
+    task2 --> gaggle
+    gaggle -->|compact_gaggle_v1| api
     task2 -->|v2-slim task_model.json| web
-    task2 -->|api_bundle + conformal bands| api
+    task2 -->|api_bundle + pilot_elo_index| api
     fcw -->|hourly_qm| api
     om -->|live forecast| api
-    web -->|POST /predict & /alternatives| api
+    civl -->|anonymous roster| api
+    web -->|"POST /predict, /alternatives, /civlcomps"| api
     db --> stats
 ```
 
@@ -119,11 +126,13 @@ flowchart TB
     erp --> s7fp
     era["scripts/era5*.py, task_model.py,<br/>forecast_*.py, wind_check.py"] --> grid
     era --> rwx
+    bgd["scripts/build_gaggle_dynamics.py"] --> lgbc
     fc["api/forecast.py"] --> grid
+    cc["api/civlcomps.py"] --> rwx
 ```
 
 Arrows are imports (`terrain.py` imports `grid.py`, so the scripts that use the terrain also use the grid); the dotted arrow is data: `pta/flight.py` works on the fixes `pta/igc.py` reads.
 
 - **The grid** (`pta/grid.py`) is the key every table shares: 0.25° chips aligned with ERA5, and 1 km cells inside them. Weather joins on `chip_id`, terrain and crossings on `cell_id` ([database.md](database.md)).
 - **Sun on the slopes** (`pta.terrain.sun_on_cell`) turns each cell's share of slopes and aspects (stored in the `cells` table) into direct sunlight for any sun position. The thermal model uses it for its `sun_direct` and `sun_energy` features. Shading by neighbouring mountains, clouds and albedo are the planned extension ([model_design.md](model_design.md)).
-- **The web page** (`web/src/scripts/`) runs the task model in the browser from `task_model.json` and asks the API only to re-plan a task with a new route or a live forecast.
+- **The web page** (`web/src/scripts/`) runs the task model in the browser from `task_model.json` and calls the API for live multi-model forecasts, `civlcomps.org` rosters, A* routing, leg risk, arrival curves and alternative task search.
