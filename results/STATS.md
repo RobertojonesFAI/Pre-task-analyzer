@@ -1,6 +1,6 @@
 # Database statistics
 
-Generated from the database by `scripts/repo_stats.py` (notebook 12) on 2026-11-19. Counts and aggregates only; pilot names and tracks stay private.
+Generated from the database by `scripts/repo_stats.py` (notebook 12) on 2026-12-07. Counts and aggregates only; pilot names and tracks stay private.
 
 ![Sites and weather chips](coverage_world.png)
 
@@ -61,7 +61,7 @@ Median flight: 2.56 h, 20 thermals at 1.47 m/s.
 | Table | Rows | Chips | Days |
 |---|---|---|---|
 | `era5_single` | 8,014,876 | 6,270 | 2083 |
-| `era5_levels` | 2,581,720 | 6,270 | 2073 |
+| `era5_levels` | 3,875,900 | 6,270 | 2075 |
 | `era5_extra` | 3,964,016 | 6,270 | 2083 |
 | `era5_land` | 63,561,788 | 6,249 | 2084 |
 | `era5_static` | 6,270 | 6,270 |  |
@@ -140,15 +140,41 @@ Class found for 94.2% of results; harness written for 13.9%.
 
 Pilot ratings: 12,060 pilots (2,181 with 20+ tasks), from 999 to 2366 (median 1477).
 
+## IGC atmospheric truth (notebook 15)
+
+| Table | Rows |
+|---|---|
+| `truth_flights` | 149,052 |
+| `truth_thermals` | 2,284,536 |
+| `truth_wind_groups` | 31,701 |
+| `truth_glide_wind` | 12,944 |
+| `truth_ceiling` | 13,202 |
+| `truth_climb_groups` | 15,378 |
+| `truth_tasks` | 2,207 |
+
+1 Hz vs 5 s sensor audit verdict: `5s_sufficient`.
+
 ## Models (latest run)
 
-Thermal model, chance of finding a climb when crossing a cell, scored on sites left out:
+Thermal model v0, chance of finding a climb when crossing a cell, scored on sites left out:
 
 | Features | AUC | Log-loss skill |
 |---|---|---|
 | pilot + terrain | 0.654 | +4.8% |
 | + sun | 0.662 | +5.4% |
 | + weather | 0.671 | +5.9% |
+
+Thermal model v1 (1 h levels, cast shadows, upwind trigger, site-balanced CV):
+
+| Stage | AUC (all) | AUC (searching) | Log-loss skill |
+|---|---|---|---|
+| `v0_baseline` | 0.671 | 0.641 | +6.0% |
+| `v1_forecast_compat` | 0.673 | 0.643 | +6.2% |
+| `v1_with_gaggle` | 0.706 | 0.678 | +8.8% |
+| `v1_era5_full` | 0.673 | 0.643 | +6.2% |
+| `v1_with_gaggle_eval_zero` | 0.659 | – | -3.5% |
+
+Landout risk model (`landout_fc`, calibrated, held-out sites): AUC **0.941**, Brier 0.0125, skill +43.5%.
 
 Task baseline without weather (mean absolute error):
 
@@ -158,6 +184,25 @@ Task baseline without weather (mean absolute error):
 | winner_kmh, new site | 5.2 km/h | 6.1 km/h |
 | goal_share, new competition | 19.6 points | 26.0 points |
 | goal_share, new site | 20.5 points | 26.0 points |
+
+Task model v2 (`v2_slim`, 1 h route weather + thermal sub-models + pilot goal blend):
+
+| Split | Stage | Winner time MAE | Within 15 min | Goal share MAE |
+|---|---|---|---|---|
+| new competition | `M0_baseline_strict` | 18.86 min | 51.7% | 19.90 pts |
+| new competition | `M1_task_v1_strict` | 17.43 min | 57.3% | 19.06 pts |
+| new competition | `M4_slim` | 16.72 min | 58.0% | 18.67 pts |
+| new competition | `M5_slim_blend` | 16.72 min | 58.0% | 18.18 pts |
+| new competition | `M5_blend` | 16.63 min | 58.3% | 18.14 pts |
+| new site | `M0_baseline_strict` | 19.15 min | 49.4% | 20.85 pts |
+| new site | `M1_task_v1_strict` | 17.90 min | 54.1% | 20.40 pts |
+| new site | `M4_slim` | 16.85 min | 56.6% | 20.04 pts |
+| new site | `M5_slim_blend` | 16.85 min | 56.6% | 19.52 pts |
+| new site | `M5_blend` | 17.11 min | 56.0% | 19.55 pts |
+
+Stopped-task risk (`P(stopped)`): AUC **0.795**, Brier 0.0436.
+
+Route planner backtest (398 tasks): A* median distance to leaders 1.209 km vs straight 0.946 km; leg risk vs landout share Spearman 0.2305.
 
 Wind pilots measured vs ERA5 at the same height:
 

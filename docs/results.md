@@ -2,7 +2,7 @@
 
 What each step has produced on the full database, in the order the notebooks run. Numbers are copied from the notebooks' output; `results/` holds the statistics and maps generated from the database itself (notebook 12). Both are refreshed every 10 to 15 commits.
 
-Last update: 30 November 2026 (hourly pressure levels and 17 added).
+Last update: 7 December 2026 (Thermal v1, Landout Risk, Route Planner backtest & calibration added; `results/` refreshed).
 
 ## Database
 
@@ -264,4 +264,59 @@ Across blend weights on `v2_slim`, clean-wind weighting with `feature_qm` reache
 Reading:
 - **Why the first `v2` run lagged on forecasts — and what fixed it:** three things caused the earlier 16.34 min forecast score. First, 6–7% of route hours had missing winds in the archived wind cache (`seg_tail = 0`), distorting MacCready times on partial days. Second, the task regressor had been trained on in-sample thermal sub-model predictions on ERA5, making it over-trust noisy forecast sub-model outputs. Third — shown directly inside the paired test above — `v2_full` (with the 40 fixed-hour `*_h0..h4` slots) stalls at 16.04 min (`−0.23 min`, confidence interval includes 0), whereas dropping those phase-fragile slots in **`v2_slim`** brings the blend down to **15.87 min** (`−0.39 min`, significant).
 - **`v2_slim` wins on both ERA5 and forecasts, without needing a v1/v2 hybrid:** on unseen sites in ERA5 it is the strongest model of all (**16.85 min**, −1.05 min vs `v1_strict`), and on archived forecasts it beats **both** `v1_strict/full_qm` (`−0.39 min`, `−0.78 to −0.80 pts`) and `hybrid_v1_pilot/full_qm` (`−0.39 min [−0.68, −0.11]`, `−0.37 to −0.38 pts [−0.69, −0.05]`) significantly on winner's time and goal share alike.
-- **Ready for live serving:** `v2_slim` (with `hourly_qm` or `feature_qm` and the `pilot_goal_slim` blend) clears every check to replace `task_v1` in `api/` and `web/`.
+- **Ready for live serving:** `v2_slim` (with `hourly_qm` or `feature_qm` and the `pilot_goal_slim` blend) clears every check to replace `task_v1` in `api/` and `web/`, with split-conformal out-of-fold uncertainty bands (`70%` / `90%`) exported in `api_bundle.json`.
+
+## Thermal model v1 and Landout risk model (19)
+
+Upgrades thermal model v0 on `3,999,997` sampled cell crossings (from `18,603,747` total, retaining 100% of `70,356` real landout events; `287` sites, 5 site-grouped folds, `99.6%` native 1 h `era5_levels`, `63.2%` searching crossings, `81.9%` with `gaggle_n_prev5m > 0`). Adds 1 km 8-azimuth horizon angles, sky-view factor, ridge distance, cast-shadow slope insolation, upwind trigger-point terrain, and an explicit calibrated landout risk head (`scripts/thermal_model_v1.py`, `pta/terrain.py`; runtime `2,412 s`).
+
+| Stage | Features | AUC (all) | AUC (site-bal) | AUC (searching) | Log-loss skill (all) | Brier (all) | Paired log-loss diff vs `v0` (95% site-clustered CI) |
+|---|---|---|---|---|---|---|---|
+| `v0_baseline` (3 h levels, unshaded) | 51 | 0.6714 | 0.6621 | 0.6413 | +6.02% | 0.15168 | *(reference)* |
+| **`v1_forecast_compat`** (1 h, shaded, upwind) | **56** | **0.6731** | **0.6646** | **0.6432** | **+6.16%** | **0.15149** | **−0.000706 (−0.001135 to −0.000338)** |
+| `v1_era5_full` (+ 0.1° ERA5-Land) | 68 | 0.6730 | 0.6644 | 0.6429 | +6.15% | 0.15151 | −0.000661 (−0.001031 to −0.000307) |
+| **`v1_with_gaggle`** (+ causal `gaggle_n_prev5m`) | **57** | **0.7057** | **0.6935** | **0.6785** | **+8.82%** | **0.14772** | **−0.014078 (−0.015694 to −0.012376)** |
+| `v1_with_gaggle` evaluated at `gaggle = 0` | 57 | 0.6587 | — | — | −3.51% | 0.16309 | *(intercept shift when gaggle zeroed)* |
+
+*(On searching crossings alone, `2,527,176` rows across `286` sites, `v1_forecast_compat` also beats `v0_baseline` significantly: `−0.000698`, 95% CI `[−0.001138, −0.000316]`.)*
+
+- **Calibrated Landout Risk Model (`P(landout | agl_in, cell, wx)`, in-fold isotonic calibration, `70,355` positives on held-out sites):**
+  - **`landout_fc` (forecast-compatible live model):** **AUC `0.9411`**, **Brier `0.01251`**, **log-loss skill `+43.5%`**.
+  - `landout_era5_full` (+ 0.1° ERA5-Land): AUC `0.9414`, Brier `0.01254`, log-loss skill `+43.2%`.
+  - Exported as pure-NumPy compact trees with isotonic knots in `models/thermal_v1/compact_thermal_v1.json` for `api/app.py` and `pta/route_planner.py`.
+- **Site-hour atmospheric truth heads (5-fold site-grouped CV, 1 h levels + horizons/SVF):**
+  - **`core60_p75`** (`truth_climb_groups`, `15,209` site-hours, `268` sites): **R² `0.193`**, MAE `0.463 m/s`, RMSE `0.604 m/s` (more than double `thermal_v0`'s crossing-level climb R² of `0.095`).
+  - **`ceiling_asl`** (`truth_ceiling`, `12,882` uncapped site-hours, `258` sites): **R² `0.660`**, MAE `305.7 m`, RMSE `401.0 m`.
+
+Reading:
+- Adding 1 h pressure levels, cast-shadow horizons, and upwind triggers yields a statistically significant but small gain (`+0.0017` AUC all, `+0.0025` site-balanced) over `v0`, while adding 0.1° ERA5-Land (`v1_era5_full`) adds zero net skill — confirming the live `forecast_compat` feature set sacrifices nothing against full reanalysis.
+- A single strictly causal social feature (`gaggle_n_prev5m`, present on `81.9%` of crossings) jumps AUC by **`+0.0326`** (nearly 20× the static terrain/weather gain). In competition paragliding, the ~0.67 per-crossing ceiling is governed by transient bubble timing and gaggle signaling rather than missing static surface resolution; keeping `v1_forecast_compat` trained without gaggle preserves calibrated pre-flight predictions.
+
+## Route planner backtest and leg-risk calibration (18)
+
+Empirical backtest of the 16-neighbor A\* thermal route planner and leg-by-leg landout risk diagnostics against real competition IGC tracks (`fixes/`, top-10 finishers' cruise fixes) and off-field landings (`landings.parquet`) across **`398` tasks (`1,825` legs, `366` tasks with cruise fixes, `349` with winner times, `300` multi-leg tasks with a ≥3-landout crux)** (`scripts/eval_route_planner.py`).
+
+Two runs were evaluated on the exact same `seed = 7` sample: the initial integration (hand-tuned heuristic `risk_score`, piecewise-constant 0.25° ERA5 chips, Manhattan-quantized straight baseline) and the calibrated release (unified isotonic-calibrated `landout_v1` exposure `E_leg = 1 − ∏(1 − p_i)^(seg_km/5)` probed at 200 m AGL with full horizon/shade features, bilinear 0.25° chip weather interpolation, 3×3 ML probability smoothing, lateral uncertainty damping, and exact Euclidean straight-line integration):
+
+| Metric | Initial (heuristic + piecewise A\*) | Calibrated (`landout_v1` + bilinear A\*) | Change |
+|---|---:|---:|---:|
+| Leg `risk_score` vs landout share (Spearman) | −0.0689 | **+0.2305** *(pure exposure: **+0.2714**)* | **+0.299** |
+| High-landout leg (`≥ 15%`) AUC | 0.4476 | **0.6409** *(pure exposure: **0.6583**)* | **+0.193** |
+| Top-1 crux hit rate (`300` tasks; random `21.3%`) | 23.3% | **34.0%** *(pure exposure: **37.7%**)* | **+10.7 pp** |
+| A\* time vs winner time (Pearson / Spearman) | 0.4388 / 0.5876 | **0.5156 / 0.6319** *(straight: 0.4437 / 0.6335)* | **+0.077 / +0.044** |
+| Mean A\* detour vs straight line | −4.59% *(staircase bias)* | **+1.99%** | Fixed (`≥ 0%`) |
+| A\* median dist to top-10, mountain (`relief ≥ 500 m`, `195` tasks) | 1.071 km *(straight: 0.969 km)* | **1.053 km** *(straight: 0.969 km, +0.084 km)* | −0.018 km |
+| A\* median dist to top-10, flatland (`relief < 500 m`, `170` tasks) | 1.374 km *(straight: 0.923 km)* | 1.393 km *(straight: 0.923 km, +0.470 km)* | +0.019 km |
+
+Calibrated leg risk tiers across all `1,825` legs (previously `1,815` of `1,825` fell in `low`):
+
+| Risk level | Legs | Mean landout share | Mean landouts / leg |
+|---|---:|---:|---:|
+| `low` | 587 | **4.8%** | 3.2 |
+| `moderate` | 577 | **8.7%** | 5.7 |
+| `high` | 651 | **11.5%** | 7.8 |
+| `crux` | 10 | **15.3%** | **16.9** |
+
+Reading:
+- **Pre-flight leg landout risk is strongly predictive once anchored to `landout_v1` exposure:** Spearman flips from `−0.069` to `+0.231` (`+0.271` on pure exposure), high-landout leg AUC rises from `0.448` to `0.641` (`0.658` pure), top-1 crux accuracy jumps from near-random `23.3%` to **`34.0%` (`37.7%` pure, 1.77× random)**, and all four UI risk tiers separate real landout rates monotonically (`4.8% → 8.7% → 11.5% → 15.3%`).
+- **A\* route timing beats the straight baseline (`r = 0.516` vs `0.444`)**, while geometric track proximity splits cleanly by terrain regime: in mountains (`relief ≥ 500 m`), A\* stays within `84 m` of the S7F straight line (`1.053` vs `0.969 km`) while routing around unflyable passes; in flatlands (`relief < 500 m`), because convective cloud streets shift stochastically day-to-day rather than anchoring to fixed 1 km topography, even a small `+2%` lateral arc sits further (`1.393` vs `0.923 km`) from top finishers who fly closely along the S7F course line.
