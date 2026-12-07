@@ -10,10 +10,16 @@ import { decodeQRFromFile, startCameraQR, type CameraScanner } from "./qr";
 import {
   API,
   apiAvailable,
+  fetchCivlEventField,
+  fetchCivlEvents,
   fetchForecastModels,
   predictRoute,
   suggestAlternatives,
   type AlternativeTask,
+  type CivlEventInfo,
+  type FieldPresetInfo,
+  type FieldSpec,
+  type FieldSummary,
   type ForecastModelInfo,
   type LegDiagnostic,
   type LegRiskLevel,
@@ -85,6 +91,24 @@ let showAstar = true;
 let showLegRisk = true;
 let lastAlternatives: AlternativeTask[] = [];
 let previewAltId: string | null = null;
+
+// Competition / pilot field selector state
+type FieldSource = "template" | "civlcomps" | "preset";
+const DEFAULT_PRESETS: FieldPresetInfo[] = [
+  { id: "pwc", label: "PWC / World Cup", launched: 125 },
+  { id: "cat1", label: "FAI Cat 1 / Nationals", launched: 115 },
+  { id: "cat2_open", label: "FAI Cat 2 Open", launched: 78 },
+  { id: "sport_enc", label: "Sport / Serial (EN-C & EN-B)", launched: 52 },
+];
+let fieldSource: FieldSource = "template";
+let civlEvents: CivlEventInfo[] = [];
+let civlPresets: FieldPresetInfo[] = DEFAULT_PRESETS;
+let civlLoadedForSite: string | null = null;
+let civlSelectedSlug = "";
+let civlSummary: FieldSummary | null = null;
+let civlBusy = false;
+let civlError = "";
+let fieldPreset = "cat2_open";
 
 // Live camera QR scanner & global listeners
 let scanner: CameraScanner | null = null;
@@ -607,6 +631,133 @@ async function loadForecastModels() {
   }
 }
 
+function currentFieldSpec(): FieldSpec | undefined {
+  if (fieldSource === "civlcomps" && civlSelectedSlug.trim()) {
+    return { source: "civlcomps", event: civlSelectedSlug.trim() };
+  }
+  if (fieldSource === "preset") {
+    return { source: "preset", preset: fieldPreset };
+  }
+  return undefined;
+}
+
+function classMixText(shares: Record<string, number> | undefined): string {
+  if (!shares) return "";
+  const parts = ["CCC", "EN-D", "EN-C", "EN-B", "EN-A"]
+    .filter((k) => (shares[k] ?? 0) >= 0.02)
+    .map((k) => `${Math.round((shares[k] ?? 0) * 100)}% ${k}`);
+  return parts.join(" · ");
+}
+
+function renderFieldUI() {
+  if (!el || !ctx) return;
+  el.querySelectorAll<HTMLButtonElement>("#p-field-src button[data-fsrc]").forEach((b) => {
+    const on = b.dataset.fsrc === fieldSource;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-checked", String(on));
+  });
+  const civlRow = $("#p-field-civl");
+  const presetRow = $("#p-field-preset");
+  const dayLblWrap = $("#p-day-wrap");
+  civlRow.hidden = fieldSource !== "civlcomps";
+  presetRow.hidden = fieldSource !== "preset";
+  // Keep past-day dropdown visible whenever ERA5 needs its weather, or when template provides the pilot field.
+  dayLblWrap.hidden = wxMode === "forecast" && fieldSource !== "template";
+
+  if (fieldSource === "civlcomps") {
+    const sel = $<HTMLSelectElement>("#p-civl-sel");
+    const opts = [`<option value="">${civlEvents.length ? "Select a CIVL Comps competition…" : (civlBusy ? "Loading CIVL Comps events…" : "No upcoming events loaded — paste URL below")}</option>`];
+    for (const ev of civlEvents) {
+      const distTag = ev.dist_km != null && ev.dist_km <= 250 ? ` · ${Math.round(ev.dist_km)} km` : "";
+      const dateTag = ev.date_from ? ` (${ev.date_from}${ev.country ? ` · ${ev.country}` : ""}${distTag})` : "";
+      opts.push(`<option value="${esc(ev.slug)}"${ev.slug === civlSelectedSlug ? " selected" : ""}>${esc(ev.title)}${esc(dateTag)}</option>`);
+    }
+    if (civlSelectedSlug && !civlEvents.some((e) => e.slug === civlSelectedSlug)) {
+      opts.push(`<option value="${esc(civlSelectedSlug)}" selected>${esc(civlSummary?.title || civlSelectedSlug)}</option>`);
+    }
+    sel.innerHTML = opts.join("");
+
+    const card = $("#p-field-card");
+    if (civlBusy) {
+      card.hidden = false;
+      card.innerHTML = `<span class="fs-meta">Loading confirmed pilots &amp; matching Elo ratings…</span>`;
+    } else if (civlError) {
+      card.hidden = false;
+      card.innerHTML = `<span class="fs-meta">${esc(civlError)}</span>`;
+    } else if (civlSummary) {
+      card.hidden = false;
+      const mix = classMixText(civlSummary.class_shares);
+      const matchTxt = `${civlSummary.elo_matched ?? 0} Elo matched${civlSummary.wprs_estimated ? ` · ${civlSummary.wprs_estimated} WPRS est.` : ""}`;
+      card.innerHTML = `<div class="fs-head"><b>${esc(civlSummary.title)}</b><span class="fs-tier">${esc(civlSummary.tier_label)}</span></div>
+        <div class="fs-meta">${civlSummary.pilots} pilots (${matchTxt}) · Top-10 Elo <b>${Math.round(civlSummary.field_top10)}</b> · Mean ${Math.round(civlSummary.field_mean)}${mix ? ` · ${esc(mix)}` : ""}</div>`;
+    } else {
+      card.hidden = true;
+    }
+  } else if (fieldSource === "preset") {
+    const sel = $<HTMLSelectElement>("#p-preset-sel");
+    sel.innerHTML = civlPresets
+      .map((p) => `<option value="${esc(p.id)}"${p.id === fieldPreset ? " selected" : ""}>${esc(p.label)} (~${p.launched} pilots)</option>`)
+      .join("");
+  }
+}
+
+async function loadCivlEvents() {
+  if (!ctx || !API) return;
+  const siteId = ctx.site.id;
+  if (civlLoadedForSite === siteId && civlEvents.length) {
+    renderFieldUI();
+    return;
+  }
+  civlBusy = true;
+  civlError = "";
+  renderFieldUI();
+  try {
+    const res = await fetchCivlEvents(siteId);
+    if (!ctx || ctx.site.id !== siteId || !el) return;
+    civlEvents = res.events ?? [];
+    if (res.presets?.length) civlPresets = res.presets;
+    civlLoadedForSite = siteId;
+    civlError = res.error ?? "";
+  } catch (e) {
+    if (ctx?.site.id === siteId && el) civlError = `Could not load CIVL Comps list: ${String((e as Error).message || e)}`;
+  } finally {
+    civlBusy = false;
+    if (el) renderFieldUI();
+  }
+}
+
+async function selectCivlEvent(slugOrUrl: string) {
+  const clean = slugOrUrl.trim();
+  if (!clean) {
+    civlSelectedSlug = "";
+    civlSummary = null;
+    civlError = "";
+    renderFieldUI();
+    staleResult();
+    return;
+  }
+  civlBusy = true;
+  civlError = "";
+  civlSummary = null;
+  renderFieldUI();
+  try {
+    const sum = await fetchCivlEventField(clean);
+    if (!el) return;
+    civlSelectedSlug = sum.slug || clean;
+    civlSummary = sum;
+    civlError = "";
+    staleResult();
+  } catch (e) {
+    if (el) {
+      civlError = `Could not load event roster: ${String((e as Error).message || e)}`;
+      civlSummary = null;
+    }
+  } finally {
+    civlBusy = false;
+    if (el) renderFieldUI();
+  }
+}
+
 function applyWxModeUI() {
   if (!el || !ctx) return;
   el.querySelectorAll<HTMLButtonElement>("#p-wx-mode button[data-mode]").forEach((b) => {
@@ -616,12 +767,13 @@ function applyWxModeUI() {
   });
   const isFc = wxMode === "forecast";
   $("#p-fc-box").hidden = !isFc;
-  $("#p-day-lbl").textContent = isFc ? "Pilot field from" : "Weather and pilots of";
+  $("#p-day-lbl").textContent = isFc ? "Pilot field from" : "Weather and template of";
   $("#p-day-hint").textContent = ctx.days.length
     ? (isFc
         ? "Pilots and ratings come from this competition day; weather comes from the live forecast."
-        : "Re-plans the task with that past competition day's ERA5 weather and pilot field.")
+        : "Re-plans the task with that past competition day's ERA5 weather (and pilot field unless overridden above).")
     : "No competition day on record at this site: tasks can be set and exported, not predicted.";
+  renderFieldUI();
   if (isFc) renderForecastControls();
 }
 
@@ -652,9 +804,32 @@ function expand() {
         </div>
       </div>
     </div>
-    <label class="day"><span id="p-day-lbl">Pilot field from</span>
-      <select id="p-day"${c.days.length ? "" : " disabled"}>${days || "<option>no competition day on record here</option>"}</select></label>
-    <p class="hint" id="p-day-hint"></p>
+    <div class="field-box" id="p-field-box">
+      <div class="field-box-head">
+        <span>Competition &amp; pilot Elo field</span>
+      </div>
+      <div class="seg seg-3 seg-sm" id="p-field-src" role="radiogroup" aria-label="Pilot field source">
+        <button type="button" role="radio" data-fsrc="template" aria-checked="true" class="on">Past day</button>
+        <button type="button" role="radio" data-fsrc="civlcomps" aria-checked="false">CIVL Comps</button>
+        <button type="button" role="radio" data-fsrc="preset" aria-checked="false">Level preset</button>
+      </div>
+      <div class="field-civl-row" id="p-field-civl" hidden>
+        <select id="p-civl-sel" aria-label="Select active CIVL Comps competition"></select>
+        <div class="field-url-bar">
+          <input type="text" id="p-civl-url" placeholder="or paste civlcomps.org/event/…">
+          <button type="button" id="p-civl-load">Load</button>
+        </div>
+        <div class="field-summary" id="p-field-card" hidden></div>
+      </div>
+      <div class="field-preset-row" id="p-field-preset" hidden style="margin-top:6px">
+        <select id="p-preset-sel" aria-label="Select competition level preset"></select>
+      </div>
+    </div>
+    <div id="p-day-wrap">
+      <label class="day"><span id="p-day-lbl">Pilot field from</span>
+        <select id="p-day"${c.days.length ? "" : " disabled"}>${days || "<option>no competition day on record here</option>"}</select></label>
+      <p class="hint" id="p-day-hint"></p>
+    </div>
     <div class="btns">
       <button id="p-tpl"${c.days.length ? "" : " disabled"}>That day's task</button>
       <button id="p-clear">Clear</button>
@@ -751,6 +926,36 @@ function expand() {
       if (lastForecast && fcChoice === "blend") renderForecastResult();
     });
   });
+  box.querySelectorAll<HTMLButtonElement>("#p-field-src button[data-fsrc]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const src = b.dataset.fsrc as FieldSource;
+      if (src === fieldSource) return;
+      fieldSource = src;
+      renderFieldUI();
+      staleResult();
+      if (fieldSource === "civlcomps") loadCivlEvents();
+    });
+  });
+  $<HTMLSelectElement>("#p-civl-sel").addEventListener("change", (e) => {
+    const slug = (e.target as HTMLSelectElement).value;
+    if (slug) selectCivlEvent(slug);
+    else selectCivlEvent("");
+  });
+  $("#p-civl-load").addEventListener("click", () => {
+    const val = $<HTMLInputElement>("#p-civl-url").value.trim();
+    if (val) selectCivlEvent(val);
+  });
+  $<HTMLInputElement>("#p-civl-url").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const val = (e.target as HTMLInputElement).value.trim();
+      if (val) selectCivlEvent(val);
+    }
+  });
+  $<HTMLSelectElement>("#p-preset-sel").addEventListener("change", (e) => {
+    fieldPreset = (e.target as HTMLSelectElement).value;
+    staleResult();
+  });
   $<HTMLSelectElement>("#p-day").addEventListener("change", async (e) => {
     const d = c.days.find((x) => x.key === (e.target as HTMLSelectElement).value) ?? null;
     await setDay(d);
@@ -841,6 +1046,7 @@ function expand() {
 
   applyWxModeUI();
   loadForecastModels();
+  if (fieldSource === "civlcomps") loadCivlEvents();
   if (task.tps.length) { setAdding(false); msg(""); }
   else { setAdding(true); startMsg(); }
   changed(true);
@@ -1155,11 +1361,14 @@ function renderForecastResult() {
     ? `Tail is flight-altitude tailwind (+) / headwind (−) in m/s${anyQm ? ", quantile-mapped to ERA5" : ""}.`
     : "W700 is tailwind (+) / headwind (−) at 700 hPa in m/s.";
 
+  const fieldTag = lastForecast.field_summary
+    ? `${lastForecast.field_summary.title} (${lastForecast.field_summary.pilots} pilots)`
+    : `pilots from ${day.date}`;
   out.innerHTML = `<div class="whatif-out">
       <div><span class="lbl">Winner's time</span><b>${hm(headH)}</b>${timeRangeHtml}</div>
       <div><span class="lbl">In goal</span><b>${pct(headGoal)}</b>${goalRangeHtml}</div>
     </div>
-    <p class="hint"><b>${esc(label)}</b> for ${esc(lastForecast.date ?? fcDate)} · pilots from ${esc(day.date)}.
+    <p class="hint"><b>${esc(label)}</b> for ${esc(lastForecast.date ?? fcDate)} · ${esc(fieldTag)}.
       ${lastForecast.ss_km} km speed section · BLH ${medBlh == null ? "–" : `${medBlh} m`} ·
       ${medTw == null ? "–" : `${medTw >= 0 ? "tailwind" : "headwind"} ${Math.abs(medTw).toFixed(1)} m/s`} ${hasFlightWind ? "at flight height" : "at 700 hPa"}${medC60 != null ? ` · climb ~${medC60.toFixed(1)} m/s` : ""} ·
       ${medCld == null ? "–" : `clouds ${medCld}%`}${medRain != null && medRain >= 0.2 ? ` · rain ${medRain.toFixed(1)} mm` : ""}${headStop != null ? ` · stop risk ${pct(headStop)}` : ""} ·
@@ -1202,11 +1411,77 @@ function diffClass(score: number): LegRiskLevel {
   return "crux";
 }
 
+function renderGaggleArrivalsHtml(pred: Prediction): string {
+  const ga = pred.gaggle_arrivals;
+  const fs = pred.field_summary;
+  if (!ga && !fs) return "";
+
+  const startLocal = toLocal(task.gates[0]);
+  const deadlineLocal = toLocal(task.deadline);
+  const parseMin = (hhmm: string): number | null => {
+    if (!hhmm || !hhmm.includes(":")) return null;
+    const [h, m] = hhmm.split(":").map(Number);
+    return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : null;
+  };
+  const startM = parseMin(startLocal);
+  const deadM = parseMin(deadlineLocal);
+
+  let fieldLine = "";
+  if (fs) {
+    const mix = classMixText(fs.class_shares);
+    fieldLine = `<div><b>${esc(fs.title)}</b> · ${fs.pilots} pilots · Top-10 Elo <b>${Math.round(fs.field_top10)}</b>${mix ? ` · ${esc(mix)}` : ""}</div>`;
+  }
+
+  let gaggleLine = "";
+  let arrHtml = "";
+  if (ga) {
+    const bits: string[] = [];
+    if (ga.lead_gaggle_size != null) bits.push(`Lead gaggle <b>~${Math.round(ga.lead_gaggle_size)}</b> pilots`);
+    if (ga.gaggle_size_med != null) bits.push(`median gaggle <b>~${Math.round(ga.gaggle_size_med)}</b>`);
+    if (ga.nn_dist_km != null) bits.push(`spacing <b>${ga.nn_dist_km.toFixed(1)} km</b>`);
+    if (ga.solo_share != null) bits.push(`solo <b>${Math.round(ga.solo_share * 100)}%</b>`);
+    if (bits.length) gaggleLine = `<div class="g-stats">Expected pack: ${bits.join(" · ")}</div>`;
+
+    const arr = ga.arrival_h;
+    const cols: [string, number | undefined][] = [
+      ["Winner", arr.winner],
+      ["25%", arr.p25],
+      ["Median", arr.median],
+      ["75%", arr.p75],
+      ["90%", arr.p90],
+    ];
+    const validCols = cols.filter(([, v]) => v != null && Number.isFinite(v));
+    if (validCols.length >= 2) {
+      arrHtml = `<div class="arr-grid">${validCols.map(([lbl, h]) => {
+        const durMin = Math.round((h ?? 0) * 60);
+        let clk = "";
+        let late = false;
+        if (startM != null) {
+          const arrM = startM + durMin;
+          clk = `${pad2(Math.floor((arrM % 1440) / 60))}:${pad2(arrM % 60)}`;
+          if (deadM != null) {
+            const relDead = deadM >= startM ? deadM : deadM + 1440;
+            late = arrM > relDead;
+          }
+        }
+        return `<div class="arr-cell${late ? " late" : ""}" title="${late ? "Past task deadline" : `${lbl} estimated goal arrival`}">
+          <span class="a-lbl">${lbl}</span>
+          <span class="a-dur">${hm(h)}</span>
+          ${clk ? `<span class="a-clk">${clk}${late ? "!" : ""}</span>` : ""}
+        </div>`;
+      }).join("")}</div>`;
+    }
+  }
+
+  return `<div class="gaggle-card">${fieldLine}${gaggleLine}${arrHtml}</div>`;
+}
+
 function renderAnalysisHtml(pred: Prediction): string {
   const diff = pred.difficulty;
   const legs = pred.legs ?? [];
   const astar = pred.astar_route;
-  if (!diff && !legs.length && !astar) return "";
+  const gaggleHtml = renderGaggleArrivalsHtml(pred);
+  if (!diff && !legs.length && !astar && !gaggleHtml) return "";
 
   const diffHtml = diff
     ? `<span class="diff-badge ${diffClass(diff.score)}">Difficulty ${diff.score}/100 · ${esc(diff.label)}</span>`
@@ -1254,7 +1529,7 @@ function renderAnalysisHtml(pred: Prediction): string {
     </table>`;
   }
 
-  return `<div class="analysis-bar">${diffHtml}${togglesHtml}</div>${astarHtml}${legsHtml}`;
+  return `${gaggleHtml}<div class="analysis-bar">${diffHtml}${togglesHtml}</div>${astarHtml}${legsHtml}`;
 }
 
 function wireAnalysisHandlers(container: HTMLElement, pred: Prediction) {
@@ -1405,6 +1680,7 @@ async function runAlternatives() {
       start_solar_h: startSolar,
       window_h: windowH,
       weather,
+      field: currentFieldSpec(),
       goal_min: goalMin,
       goal_max: goalMax,
       target_winner_h: targetH,
@@ -1474,6 +1750,7 @@ async function runPredict() {
         start_solar_h: startSolar,
         window_h: windowH,
         weather: { source: "forecast", date: fcDate, models: modelIds },
+        field: currentFieldSpec(),
       });
       if (!el) return;
       lastForecast = j;
@@ -1504,6 +1781,7 @@ async function runPredict() {
       start_solar_h: startSolar,
       window_h: windowH,
       weather: { source: "era5" },
+      field: currentFieldSpec(),
     });
     if (!el) return;
     lastPrediction = j;

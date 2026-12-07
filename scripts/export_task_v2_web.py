@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from api import civlcomps as CC  # noqa: E402
 from pta import lgb_compact as LC  # noqa: E402
 import task_model_v2 as TM2  # noqa: E402
 
@@ -179,6 +180,191 @@ def compute_conformal_uncertainty(
     return out
 
 
+def export_pilot_elo_index_and_priors(
+    db: Path,
+    v2_dir: Path,
+    pilot_df: pd.DataFrame,
+    tasks_df: pd.DataFrame,
+) -> tuple[int, dict[str, Any]]:
+    """Export anonymous `pilot_elo_index.parquet` (keyed only by `civl_id` and hashed name,
+    zero plain-text names) plus empirical `field_priors` (`by_class`, `wprs_to_elo`,
+    `glider_classes`, and `presets`) for live CIVL Comps roster evaluation."""
+    priors = json.loads(json.dumps(CC.DEFAULT_FIELD_PRIORS))
+
+    # 1. Glider model -> class map from `DB/gliders.parquet` (~2,256 models, ~35 KB in JSON)
+    gliders_p = db / "gliders.parquet"
+    if gliders_p.exists():
+        try:
+            gdf = pd.read_parquet(gliders_p, columns=["glider_key", "glider_class"])
+            gdf = gdf.dropna(subset=["glider_key", "glider_class"])
+            valid_cls = {"CCC", "EN-D", "EN-C", "EN-B", "EN-A"}
+            gmap = {
+                str(r.glider_key): str(r.glider_class)
+                for r in gdf.itertuples(index=False)
+                if str(r.glider_key) and str(r.glider_class) in valid_cls
+            }
+            if gmap:
+                priors["glider_classes"] = gmap
+        except Exception:
+            pass
+
+    # 2. Per-class empirical priors from `pilot_df`
+    if len(pilot_df) and "glider_class" in pilot_df.columns:
+        by_cls = dict(priors["by_class"])
+        for cls in ("CCC", "EN-D", "EN-C", "EN-B", "EN-A"):
+            sub = pilot_df[pilot_df["glider_class"] == cls]
+            if len(sub) >= 20:
+                sr = sub["pilot_prev_speed_ratio"].dropna()
+                by_cls[cls] = {
+                    "rating": round(float(sub["rating_before"].median()), 1),
+                    "prev_goal_rate": round(float(sub["pilot_prev_goal_rate"].median()), 3),
+                    "prev_speed_ratio": round(float(sr.median()), 3) if len(sr) >= 10 else by_cls[cls]["prev_speed_ratio"],
+                    "harness_code": round(float(sub["harness_code"].median()), 1) if "harness_code" in sub else by_cls[cls]["harness_code"],
+                }
+        priors["by_class"] = by_cls
+
+    # 3. Anonymous `pilot_elo_index.parquet` from `pilot_ratings.parquet` + `pilots.parquet` + `results.parquet`
+    pr_path = db / "pilot_ratings.parquet"
+    elo_path = v2_dir / "pilot_elo_index.parquet"
+    n_indexed = 0
+    if pr_path.exists():
+        pr = pd.read_parquet(pr_path, columns=["pilot_key", "rating", "tasks"]).drop_duplicates("pilot_key")
+        if len(pr):
+            # Calibrate `wprs_to_elo` curve quantiles against the real Elo distribution.
+            if len(pr) >= 500:
+                rated = pr[pr["tasks"] >= 3]["rating"].to_numpy(dtype=np.float64)
+                if len(rated) >= 200:
+                    qs = [0.999, 0.992, 0.975, 0.93, 0.85, 0.70, 0.50, 0.30, 0.15, 0.05]
+                    priors["wprs_to_elo"] = {
+                        "rank": [1, 10, 30, 80, 200, 500, 1000, 2000, 4000, 8000],
+                        "elo": [round(float(np.quantile(rated, q)), 1) for q in qs],
+                    }
+
+            # Attach integer `civl_id` and hashed identity (plain names never written to disk).
+            civl_map: dict[str, int] = {}
+            hash_map: dict[str, str] = {}
+            pilots_p = db / "pilots.parquet"
+            if pilots_p.exists():
+                import pyarrow.parquet as pq
+
+                p_have = set(pq.ParquetFile(pilots_p).schema.names)
+                p_cols = [c for c in ("pilot_key", "civl_id", "name", "nat") if c in p_have]
+                pdf = pd.read_parquet(pilots_p, columns=p_cols).drop_duplicates("pilot_key")
+                for r in pdf.itertuples(index=False):
+                    pk = str(r.pilot_key)
+                    cid_v = getattr(r, "civl_id", None)
+                    if cid_v is not None and pd.notna(cid_v):
+                        try:
+                            iv = int(float(cid_v))
+                            if iv > 0:
+                                civl_map[pk] = iv
+                        except (TypeError, ValueError):
+                            pass
+                    nm = getattr(r, "name", None)
+                    nt = getattr(r, "nat", "")
+                    if isinstance(nm, str) and nm.strip():
+                        nh = CC.hash_pilot_identity(nm, nt)
+                        if nh:
+                            hash_map[pk] = nh
+
+            # Parse `civl:<id>` directly from `pilot_key` when `pilots.parquet` lacks an entry.
+            for pk in pr["pilot_key"].astype(str):
+                if pk not in civl_map and pk.startswith("civl:"):
+                    tail = pk.split(":", 1)[1]
+                    if tail.isdigit():
+                        civl_map[pk] = int(tail)
+
+            # Aggregate each pilot's historical goal rate, speed ratio, and usual glider class.
+            goal_rate_map: dict[str, float] = {}
+            speed_ratio_map: dict[str, float] = {}
+            glider_cls_map: dict[str, str] = {}
+            res_p = db / "results.parquet"
+            if res_p.exists():
+                import pyarrow.parquet as pq
+
+                r_have = set(pq.ParquetFile(res_p).schema.names)
+                r_cols = [c for c in ("result_id", "task_key", "pilot_key", "status", "time_s", "name", "nat") if c in r_have]
+                res = pd.read_parquet(res_p, columns=r_cols)
+                res = res[~res["status"].isin(["abs", "dnf", "dsq"]) & res["pilot_key"].notna()].copy()
+                # Also backfill name_hash from results if pilots.parquet missed any row.
+                if "name" in res.columns:
+                    sub_nh = res.drop_duplicates("pilot_key", keep="last")
+                    for r in sub_nh.itertuples(index=False):
+                        pk = str(r.pilot_key)
+                        if pk not in hash_map:
+                            nh = CC.hash_pilot_identity(getattr(r, "name", ""), getattr(r, "nat", ""))
+                            if nh:
+                                hash_map[pk] = nh
+
+                res["in_goal"] = (res["status"] == "goal").astype(np.int32)
+                if len(tasks_df) and {"task_key", "ss_km", "winner_kmh"} <= set(tasks_df.columns):
+                    res = res.merge(
+                        tasks_df[["task_key", "ss_km", "winner_kmh"]].drop_duplicates("task_key"),
+                        on="task_key", how="left",
+                    )
+                    p_kmh = np.where(
+                        (res["in_goal"] == 1) & (res["time_s"] > 0) & res["ss_km"].notna(),
+                        res["ss_km"] / (res["time_s"] / 3600.0),
+                        np.nan,
+                    )
+                    p_kmh = np.where((p_kmh >= 5.0) & (p_kmh <= 80.0), p_kmh, np.nan)
+                    res["sr"] = np.where(np.isfinite(p_kmh) & (res["winner_kmh"] > 0), p_kmh / res["winner_kmh"], np.nan)
+                else:
+                    res["sr"] = np.nan
+
+                agg = res.groupby("pilot_key", sort=False).agg(
+                    n_res=("in_goal", "size"),
+                    n_goal=("in_goal", "sum"),
+                    sr_sum=("sr", "sum"),
+                    sr_cnt=("sr", "count"),
+                )
+                for pk, row in agg.iterrows():
+                    pk_s = str(pk)
+                    nr = float(row["n_res"])
+                    ng = float(row["n_goal"])
+                    goal_rate_map[pk_s] = (ng + 2.5) / (nr + 5.0)
+                    sc = float(row["sr_cnt"])
+                    if sc > 0:
+                        speed_ratio_map[pk_s] = (float(row["sr_sum"]) + 2.0 * 0.86) / (sc + 2.0)
+
+                rg_p = db / "result_gliders.parquet"
+                if rg_p.exists() and "result_id" in res.columns:
+                    rg = pd.read_parquet(rg_p, columns=["result_id", "glider_class"]).dropna()
+                    rm = res[["result_id", "pilot_key"]].merge(rg, on="result_id", how="inner")
+                    if len(rm):
+                        last_cls = rm.groupby("pilot_key", sort=False)["glider_class"].last()
+                        glider_cls_map = {str(k): str(v) for k, v in last_cls.items()}
+
+            idx_rows = []
+            for r in pr.itertuples(index=False):
+                pk = str(r.pilot_key)
+                cid_i = civl_map.get(pk, -1)
+                nh = hash_map.get(pk, "")
+                if cid_i < 0 and not nh:
+                    continue
+                idx_rows.append({
+                    "civl_id": int(cid_i),
+                    "name_hash": nh,
+                    "rating": float(r.rating),
+                    "tasks": int(r.tasks),
+                    "prev_goal_rate": float(goal_rate_map.get(pk, 0.45)),
+                    "prev_speed_ratio": float(speed_ratio_map.get(pk, float("nan"))),
+                    "usual_glider_class": str(glider_cls_map.get(pk, "")),
+                })
+
+            if idx_rows:
+                idx_df = pd.DataFrame(idx_rows)
+                idx_df["civl_id"] = idx_df["civl_id"].astype(np.int64)
+                idx_df["rating"] = idx_df["rating"].astype(np.float32)
+                idx_df["tasks"] = idx_df["tasks"].astype(np.int32)
+                idx_df["prev_goal_rate"] = idx_df["prev_goal_rate"].astype(np.float32)
+                idx_df["prev_speed_ratio"] = idx_df["prev_speed_ratio"].astype(np.float32)
+                idx_df.to_parquet(elo_path, index=False)
+                n_indexed = len(idx_df)
+
+    return n_indexed, priors
+
+
 def export_all(
     db: Path,
     v2_dir: Path | None = None,
@@ -318,6 +504,7 @@ def export_all(
     w_slim_goal = float(blend_meta.get("blend_weight_slim_goal_task", 0.5))
     fc_scores_p = db / "models" / "forecast_multivar_eval" / "task_v2" / "task_v2_e2e_scores.csv"
     uncertainty_cfg = compute_conformal_uncertainty(w, fc_scores_path=fc_scores_p)
+    n_elo_indexed, field_priors = export_pilot_elo_index_and_priors(db, v2, pilot_df, w)
 
     api_bundle = {
         "version": "v2_slim",
@@ -334,6 +521,7 @@ def export_all(
         "pilot_goal_calibration": meta.get("slim_pilot_goal_calibration"),
         "blend_weight_slim_goal_task": w_slim_goal,
         "uncertainty": uncertainty_cfg,
+        "field_priors": field_priors,
         "forecast_calibration": {
             "recommended_qm_mode": rec_qm_mode,
             "recommended_apply": rec_qm_apply,
@@ -347,6 +535,7 @@ def export_all(
         "sites_exported": n_sites,
         "tasks_exported": int(len(w)),
         "pilot_rows_exported": n_pilot_rows,
+        "elo_index_pilots": n_elo_indexed,
         "qm_models_loaded": sorted(cal_models.keys()),
         "web_model_mb": round((web / "task_model.json").stat().st_size / 1e6, 2),
         "api_bundle_mb": round(bundle_path.stat().st_size / 1e6, 2),
@@ -355,7 +544,7 @@ def export_all(
     print(
         f"Exported v2_slim -> web_data ({n_sites} sites, {len(w):,} tasks, task_model.json={summary['web_model_mb']:.2f} MB) "
         f"& api_bundle.json={summary['api_bundle_mb']:.2f} MB (QM models={len(cal_models)}, "
-        f"pilot_fields={summary['pilot_fields_mb']:.2f} MB)",
+        f"pilot_fields={summary['pilot_fields_mb']:.2f} MB, elo_index={n_elo_indexed:,} pilots)",
         flush=True,
     )
     return summary
